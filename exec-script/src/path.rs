@@ -218,7 +218,7 @@ pub(crate) fn augment_windows_env_path(env: &mut BTreeMap<String, String>) {
         .cloned()
         .unwrap_or_else(|| "PATH".to_owned());
 
-    let existing = env.get(&path_key).map(String::as_str).unwrap_or("");
+    let existing = env.get(&path_key).map_or("", String::as_str);
     let entries = split_windows_path(existing);
     let updated = augment_windows_path_entries(entries, GIT_USR_BIN, system_openssh.as_deref());
     env.insert(path_key, join_windows_path(&updated));
