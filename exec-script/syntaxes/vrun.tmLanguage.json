@@ -1,0 +1,254 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Vrun",
+  "scopeName": "source.vrun",
+  "fileTypes": [
+    "vrun"
+  ],
+  "patterns": [
+    {
+      "include": "#gotmpl"
+    },
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#variables"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#builtins"
+    },
+    {
+      "include": "#fallbacks"
+    },
+    {
+      "include": "#booleans"
+    },
+    {
+      "include": "#assignment"
+    },
+    {
+      "include": "#tests"
+    },
+    {
+      "include": "#flags"
+    }
+  ],
+  "repository": {
+    "gotmpl": {
+      "begin": "\\{\\{-?",
+      "end": "-?\\}\\}",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.template-expression.begin.vrun"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.template-expression.end.vrun"
+        }
+      },
+      "name": "meta.embedded.block.gotmpl.vrun",
+      "patterns": [
+        {
+          "name": "comment.block.gotmpl.vrun",
+          "begin": "/\\*",
+          "end": "\\*/"
+        },
+        {
+          "name": "keyword.control.gotmpl.vrun",
+          "match": "\\b(if|else|end|range|with|define|template|block|nil|true|false)\\b"
+        },
+        {
+          "name": "variable.other.gotmpl.vrun",
+          "match": "\\.(env|os|cwd|args|flags|positional)(\\.[A-Za-z_][A-Za-z0-9_]*)*|\\$[A-Za-z_][A-Za-z0-9_]*"
+        },
+        {
+          "name": "support.function.sprig.vrun",
+          "match": "\\b(default|empty|coalesce|ternary|upper|lower|title|trim|trimAll|trimPrefix|trimSuffix|replace|contains|hasPrefix|hasSuffix|split|join|quote|squote|env|expandenv|eq|ne|lt|le|gt|ge|and|or|not|len|index|list|dict|get|set|hasKey|keys|values)\\b"
+        },
+        {
+          "name": "string.quoted.double.gotmpl.vrun",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.gotmpl.vrun",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.raw.gotmpl.vrun",
+          "begin": "`",
+          "end": "`"
+        },
+        {
+          "name": "constant.numeric.gotmpl.vrun",
+          "match": "\\b[0-9]+(\\.[0-9]+)?\\b"
+        },
+        {
+          "name": "keyword.operator.gotmpl.vrun",
+          "match": "\\||:=|="
+        }
+      ]
+    },
+    "comment": {
+      "name": "comment.line.number-sign.vrun",
+      "match": "(?<=^|\\s)#.*$"
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.vrun",
+          "begin": "'",
+          "end": "'"
+        },
+        {
+          "name": "string.quoted.double.vrun",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.line-continuation.vrun",
+              "match": "\\\\$"
+            },
+            {
+              "name": "constant.character.escape.vrun",
+              "match": "\\\\([\"\\\\$ntr])"
+            },
+            {
+              "include": "#gotmpl"
+            },
+            {
+              "include": "#commandSubst"
+            },
+            {
+              "include": "#variables"
+            }
+          ]
+        }
+      ]
+    },
+    "commandSubst": {
+      "name": "meta.embedded.block.command-substitution.vrun",
+      "begin": "\\$\\(",
+      "end": "\\)",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.command-substitution.begin.vrun"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.command-substitution.end.vrun"
+        }
+      },
+      "patterns": [
+        {
+          "include": "$self"
+        }
+      ]
+    },
+    "variables": {
+      "patterns": [
+        {
+          "include": "#commandSubst"
+        },
+        {
+          "name": "variable.other.bracket.vrun",
+          "match": "\\$\\{[^}]+\\}"
+        },
+        {
+          "name": "variable.language.vrun",
+          "match": "\\$(?:EXIT_CODE|PWD|OLDPWD)\\b"
+        },
+        {
+          "name": "variable.parameter.positional.vrun",
+          "match": "\\$[0-9]+\\b"
+        },
+        {
+          "name": "variable.other.normal.vrun",
+          "match": "\\$[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "constant.character.escape.line-continuation.vrun",
+          "match": "\\\\$"
+        },
+        {
+          "name": "keyword.operator.logical.vrun",
+          "match": "&&|\\|\\||(?<=^|[\\s(])!(?=\\s)"
+        },
+        {
+          "name": "keyword.operator.pipe.vrun",
+          "match": "\\|"
+        },
+        {
+          "name": "keyword.operator.comparison.vrun",
+          "match": "==|!=|<=|>="
+        },
+        {
+          "name": "keyword.operator.redirect.vrun",
+          "match": "2>>|2>|>>|>|<"
+        },
+        {
+          "name": "punctuation.section.group.vrun",
+          "match": "[()]"
+        },
+        {
+          "name": "punctuation.section.block.vrun",
+          "match": "(?<=^|\\s)[{}](?=$|\\s|;|\\||&|>|<|\\))"
+        },
+        {
+          "name": "punctuation.terminator.statement.vrun",
+          "match": ";"
+        }
+      ]
+    },
+    "keywords": {
+      "name": "keyword.control.vrun",
+      "match": "(?<=^|[\\s;|&({])(if|elseif|elif|else|exit)(?=$|[\\s;|&)])"
+    },
+    "builtins": {
+      "name": "support.function.builtin.vrun",
+      "match": "(?<=^|[\\s;|&({])(export|dotenv|unset|cd|pwd|cwd|pushd|popd)(?=$|[\\s;|&)])"
+    },
+    "fallbacks": {
+      "name": "support.function.vrun",
+      "match": "(?<=^|[\\s;|&({])(echo|cat|print|printf|which)(?=$|[\\s;|&)])"
+    },
+    "booleans": {
+      "name": "constant.language.boolean.vrun",
+      "match": "(?<=^|[\\s(&|!])(true|false)(?=$|[\\s)&|{;])"
+    },
+    "assignment": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)=",
+      "captures": {
+        "1": {
+          "name": "variable.other.assignment.vrun"
+        }
+      }
+    },
+    "tests": {
+      "name": "keyword.operator.test.vrun",
+      "match": "(?<=^|[\\s(&|!])-(?:e|f|d|z|n)(?=\\s)"
+    },
+    "flags": {
+      "name": "variable.parameter.option.vrun",
+      "match": "(?<=\\s)--?[A-Za-z0-9][A-Za-z0-9_-]*"
+    }
+  }
+}

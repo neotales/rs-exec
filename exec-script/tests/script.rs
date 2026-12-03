@@ -1,445 +1,1050 @@
-//! The argument vectors each runtime builds.
+//! Integration tests for portable `.vrun` scripts.
 
-use neotales_exec::{Command, which};
+#![cfg(unix)]
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use neotales_exec::{CommandView, add_logger, which};
 use neotales_exec_script::{
-    awk, bash, bun, cmd, dart, deno, dotnet, elixir, fish, golang, groovy, julia, lua, node,
-    nushell, perl, php, powershell, pwsh, python, r, racket, ruby, sh, tcl, uv, zsh,
+    DEFAULT_EXTENSION, Error, Runner, Script, Value, parse_args, split_args,
 };
 
-fn args(command: &Command) -> Vec<String> {
-    command
-        .arguments()
-        .iter()
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect()
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos())
+    ))
 }
 
 #[test]
-fn bash_inline_puts_script_after_dash_c() {
-    let command = bash::inline("echo hi", []);
+fn parses_quotes_comments_continuations_and_errors() {
+    let script = Script::parse(
+        r#"
+        # leading comment
+        export VAR="TEST"
+        echo 'literal $VAR' "expanded $VAR" \
+            trailing
+        "#,
+    )
+    .expect("parses");
+    assert_eq!(script.statements.len(), 2);
 
-    assert!(command.program().to_string_lossy().contains("bash"));
+    let err = Script::parse("echo 'unterminated").expect_err("unterminated single quote");
+    assert!(matches!(err, Error::Parse { line: 1, .. }));
+
+    let err = Script::parse("(echo hi").expect_err("unclosed paren");
+    assert!(matches!(err, Error::Parse { line: 1, .. }));
+
+    let err = Script::parse("echo hi >").expect_err("missing redirect target");
+    assert!(matches!(err, Error::Parse { .. }));
+}
+
+#[test]
+fn export_and_variable_expansion_respect_quotes() {
+    let output = Runner::new()
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output(
+            r#"
+            export VAR="TEST"
+            export GREETING="hello $VAR"
+            export LITERAL='raw $VAR'
+            printf '%s|%s|%s|%s' "$VAR" "$GREETING" "$LITERAL" "${UNSET:-fallback}"
+            "#,
+        )
+        .expect("run");
+
+    assert!(output.is_ok());
+    assert_eq!(output.text(), "TEST|hello TEST|raw $VAR|fallback");
+    assert_eq!(output.env.get("VAR").map(String::as_str), Some("TEST"));
     assert_eq!(
-        args(&command),
-        [
-            "--noprofile",
-            "--norc",
-            "-eo",
-            "pipefail",
-            "-c",
-            "echo hi",
-            "bash"
-        ]
+        output.env.get("GREETING").map(String::as_str),
+        Some("hello TEST")
+    );
+    assert_eq!(
+        output.env.get("LITERAL").map(String::as_str),
+        Some("raw $VAR")
     );
 }
 
 #[test]
-fn bash_script_treats_one_sh_line_as_a_file() {
-    let command = bash::script("  script.sh  ", ["one"]);
+fn dotenv_loads_variables_relative_to_current_dir() {
+    let dir = unique_temp_dir("vrun-dotenv");
+    fs::create_dir_all(dir.join("config")).expect("create dir");
+    fs::write(
+        dir.join("config/app.env"),
+        "# comment\nAPP_NAME=\"neotales\"\nAPP_ENV=prod\nFULL=\"$APP_NAME-$APP_ENV\"\nRAW='$APP_NAME'\n",
+    )
+    .expect("write env");
 
-    assert_eq!(command.arguments()[4], "script.sh");
-    assert_eq!(args(&command)[5], "one");
+    let output = Runner::new()
+        .current_dir(&dir)
+        .output(
+            r#"
+            dotenv "config/app.env"
+            printf '%s|%s|%s|%s' "$APP_NAME" "$APP_ENV" "$FULL" "$RAW"
+            "#,
+        )
+        .expect("run");
+
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert!(output.is_ok());
+    assert_eq!(output.text(), "neotales|prod|neotales-prod|$APP_NAME");
 }
 
 #[test]
-fn sh_inline_passes_dash_c() {
-    let command = sh::inline("echo hi", []);
+fn pipes_and_short_circuit_chains_work() {
+    if which("grep").is_none() || which("tr").is_none() {
+        return;
+    }
 
-    assert_eq!(args(&command), ["-e", "-c", "echo hi", "sh"]);
+    let output = Runner::new()
+        .output(
+            r#"
+            false || echo "recovered" | tr 'a-z' 'A-Z'
+            true && echo "second"
+            false && echo "skipped"
+            echo "alpha" | grep -q "beta" || echo "not-found"
+            "#,
+        )
+        .expect("run");
+
+    assert!(output.is_ok());
+    assert_eq!(output.lines(), ["RECOVERED", "second", "not-found"]);
 }
 
 #[test]
-fn node_script_chooses_file_or_inline() {
-    let file = node::script("app.js", ["--x"]);
-    assert_eq!(args(&file), ["app.js", "--x"]);
-    assert!(file.program().to_string_lossy().contains("node"));
+fn file_redirections_create_append_and_read_stdin() {
+    if which("cat").is_none() {
+        return;
+    }
 
-    let inline = node::script("console.log(1)", []);
-    assert_eq!(args(&inline), ["-e", "console.log(1)"]);
+    let dir = unique_temp_dir("vrun-redirect");
+    fs::create_dir_all(&dir).expect("create dir");
+
+    let output = Runner::new()
+        .current_dir(&dir)
+        .output(
+            r#"
+            echo "first" > out.txt
+            echo "second" > out.txt
+            echo "third" >> out.txt
+            cat < out.txt
+            "#,
+        )
+        .expect("run");
+
+    let on_disk = fs::read_to_string(dir.join("out.txt")).expect("read out.txt");
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert!(output.is_ok());
+    assert_eq!(on_disk, "second\nthird\n");
+    assert_eq!(output.lines(), ["second", "third"]);
 }
 
 #[test]
-fn bun_script_chooses_file_or_inline() {
-    assert_eq!(args(&bun::script("app.ts", [])), ["app.ts"]);
-    assert_eq!(
-        args(&bun::script("console.log(1)", [])),
-        ["-e", "console.log(1)"]
-    );
+fn process_substitution_stdin_command_feeds_command_stdin() {
+    if which("tr").is_none() {
+        return;
+    }
+
+    let output = Runner::new()
+        .output(
+            r#"
+            tr 'a-z' 'A-Z' < (echo "from subcommand" && echo "line two")
+            "#,
+        )
+        .expect("run");
+
+    assert!(output.is_ok());
+    assert_eq!(output.lines(), ["FROM SUBCOMMAND", "LINE TWO"]);
 }
 
 #[test]
-fn cmd_file_runs_through_dash_c() {
-    let command = cmd::file("a.bat", ["1"]);
+fn grouping_with_parens_isolates_env_and_supports_redirects_and_pipes() {
+    if which("grep").is_none() {
+        return;
+    }
 
-    assert_eq!(args(&command), ["/d", "/c", "a.bat", "1"]);
+    let dir = unique_temp_dir("vrun-group");
+    fs::create_dir_all(&dir).expect("create dir");
+
+    let output = Runner::new()
+        .current_dir(&dir)
+        .output(
+            r#"
+            export OUTER="outer"
+            (export OUTER="inner" && echo "$OUTER") > group.txt
+            echo "after:$OUTER"
+            (false || true) && echo "grouped-bool"
+            (echo "keep-me" && echo "drop-me") | grep "keep"
+            "#,
+        )
+        .expect("run");
+
+    let group_file = fs::read_to_string(dir.join("group.txt")).expect("read group.txt");
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert!(output.is_ok());
+    assert_eq!(group_file, "inner\n");
+    assert_eq!(output.lines(), ["after:outer", "grouped-bool", "keep-me"]);
 }
 
 #[test]
-fn golang_file_runs_the_file() {
-    let command = golang::file("main.go", []);
+fn gotmpl_renders_os_env_args_and_sprig_helpers() {
+    let output = Runner::new()
+        .env("GREETING", "world")
+        .arg("cli-arg")
+        .data("custom", Value::String("extra".to_owned()))
+        .output(
+            r#"
+            {{- if eq .os.platform "windows" -}}
+            echo "win:{{ .os.arch }}:{{ .env.GREETING | upper }}"
+            {{- else -}}
+            echo "platform={{ .os.platform }} arch={{ .os.arch }} msg={{ .env.GREETING | upper }} opt={{ .env.UNSET_VAR | default "none" }} custom={{ .custom }}"
+            {{- end }}
+            echo "arg1=$1"
+            "#,
+        )
+        .expect("run");
 
-    assert_eq!(args(&command), ["run", "main.go"]);
+    assert!(output.is_ok());
+    let expected_first = if cfg!(windows) {
+        format!("win:{}:WORLD", std::env::consts::ARCH)
+    } else {
+        format!(
+            "platform={} arch={} msg=WORLD opt=none custom=extra",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    };
+    assert_eq!(output.lines(), [expected_first, "arg1=cli-arg".to_owned()]);
+
+    let logic = Runner::new()
+        .env("A", "yes")
+        .render(
+            r#"{{ if and (ne .os.platform "plan9") (or (eq .env.A "yes") (not .env.B)) }}ok{{ end }}"#,
+        )
+        .expect("render");
+    assert_eq!(logic, "ok");
 }
 
 #[test]
-fn golang_inline_writes_a_temporary_file() {
-    let command = golang::inline("package main", []).expect("inline Go");
+fn script_extension_defaults_to_vrun_and_can_be_overridden() {
+    assert_eq!(DEFAULT_EXTENSION, ".vrun");
 
-    let temp = command.temp_file().expect("temp file");
-    #[cfg(unix)]
-    assert!(temp.starts_with(std::env::var_os("HOME").unwrap()));
-    assert!(temp.to_string_lossy().ends_with(".go"));
-    assert_eq!(
-        args(&command),
-        vec!["run".to_owned(), temp.to_string_lossy().into_owned()]
-    );
+    let dir = unique_temp_dir("vrun-ext");
+    fs::create_dir_all(&dir).expect("create dir");
+    let vrun_file = dir.join("build.vrun");
+    let custom_file = dir.join("build.task");
+    fs::write(&vrun_file, "echo from-vrun\n").expect("write vrun");
+    fs::write(&custom_file, "echo from-custom\n").expect("write custom");
+
+    let default_runner = Runner::new();
+    assert!(default_runner.is_script_file("build.vrun"));
+    assert!(!default_runner.is_script_file("build.task"));
+    assert!(!default_runner.is_script_file("echo hi\necho bye.vrun"));
+
+    let out1 = default_runner
+        .output_script(vrun_file.to_str().expect("utf8"))
+        .expect("run vrun");
+    assert_eq!(out1.text().trim(), "from-vrun");
+
+    let custom_runner = Runner::new().extension("task");
+    assert_eq!(custom_runner.get_extension(), ".task");
+    assert!(custom_runner.is_script_file("build.task"));
+    let out2 = custom_runner
+        .output_script(custom_file.to_str().expect("utf8"))
+        .expect("run custom");
+    assert_eq!(out2.text().trim(), "from-custom");
+
+    fs::remove_dir_all(&dir).expect("cleanup");
 }
 
 #[test]
-fn inline_scripts_use_distinct_private_files() {
-    let go = golang::inline("same source", []).expect("inline Go");
-    let other = golang::script("same source", []).expect("Go script");
-    let cs = dotnet::script("same source", []).expect(".NET script");
-    let paths = [
-        go.temp_file().unwrap(),
-        other.temp_file().unwrap(),
-        cs.temp_file().unwrap(),
-    ];
-    assert_ne!(paths[0], paths[1]);
-    assert_ne!(paths[1].parent(), paths[0].parent());
-    for path in paths {
-        assert_eq!(std::fs::read(path).unwrap(), b"same source");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            assert_eq!(
-                std::fs::metadata(path.parent().unwrap())
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
+fn global_exec_logger_observes_vrun_commands_until_detached() {
+    let _guard = LOG_LOCK.lock().expect("lock");
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&count);
+
+    let handle = add_logger(move |view: &CommandView| {
+        if view.program == "echo" && view.args == ["vrun-logger-probe"] {
+            counter.fetch_add(1, Ordering::SeqCst);
         }
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    });
+
+    Runner::new()
+        .output("echo vrun-logger-probe")
+        .expect("first run");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    handle.detach();
+    Runner::new()
+        .output("echo vrun-logger-probe")
+        .expect("second run");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn backslash_multiline_commands_and_windows_paths_work() {
+    let out = Runner::new()
+        .output(
+            "printf '%s|%s|%s|%s\\n' \\\n  one \\\r\n  --flag \\\n  hel\\\nlo \\\n  C:\\Users\\test\\file.txt\n\
+             echo \"multi \\\nline\"\n\
+             echo first \\\n  && echo second",
+        )
+        .expect("multiline");
+
+    assert!(out.is_ok());
+    assert_eq!(
+        out.lines(),
+        [
+            "one|--flag|hello|C:\\Users\\test\\file.txt",
+            "multi line",
+            "first",
+            "second",
+        ]
+    );
+
+    if which("grep").is_some() {
+        let piped = Runner::new()
+            .output("echo piped-line \\\n  | grep piped")
+            .expect("multiline pipe");
+        assert_eq!(piped.text().trim(), "piped-line");
     }
 }
 
 #[test]
-fn dotnet_file_separates_program_arguments() {
-    let command = dotnet::file("app.cs", ["a"]);
+fn neotales_args_line_populates_flags_and_positional_in_model() {
+    let split = split_args("--release --target 'x86_64 linux' input.vrun");
+    let parsed = parse_args(&split);
+    assert_eq!(parsed.get_bool("release"), Some(true));
+    assert_eq!(parsed.get_str("target"), Some("x86_64 linux"));
+    assert_eq!(parsed.positional(), ["input.vrun"]);
 
-    assert_eq!(args(&command), ["run", "--file", "app.cs", "--", "a"]);
+    let output = Runner::new()
+        .args_line("--release --target 'x86_64 linux' input.vrun")
+        .output(
+            r#"
+            {{- if .flags.release -}}
+            echo "target={{ .flags.target }} pos={{ index .positional 0 }} raw={{ index .args 0 }}"
+            {{- end -}}
+            "#,
+        )
+        .expect("run");
+
+    assert!(output.is_ok());
     assert_eq!(
-        args(&dotnet::file("app.cs", [])),
-        ["run", "--file", "app.cs"]
-    );
-    assert_eq!(args(&dotnet::file("lib.dll", ["a"])), ["lib.dll", "a"]);
-    assert_eq!(
-        args(&dotnet::file("app.csproj", [])),
-        ["run", "--project", "app.csproj"]
+        output.text().trim(),
+        "target=x86_64 linux pos=input.vrun raw=--release"
     );
 }
 
 #[test]
-fn powershell_and_pwsh_share_the_shape() {
-    let expected = [
-        "-NoLogo",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        "a.ps1",
-    ];
-    assert_eq!(args(&powershell::file("a.ps1", [])), expected);
-    assert_eq!(args(&pwsh::file("a.ps1", [])), expected);
+fn exit_code_env_var_is_updated_between_completed_lines() {
+    if which("sh").is_none() {
+        return;
+    }
+
+    let output = Runner::new()
+        .output(
+            r#"
+            echo "initial:$EXIT_CODE"
+            sh -c "exit 7"
+            echo "after-fail:$EXIT_CODE"
+            echo "after-ok:$EXIT_CODE"
+            sh -c "exit 5" || echo "or:$EXIT_CODE"
+            (sh -c "exit 9")
+            echo "after-group:$EXIT_CODE"
+            "#,
+        )
+        .expect("run");
+
+    assert!(output.is_ok());
     assert_eq!(
-        args(&pwsh::script("Write-Output hi", [])),
+        output.lines(),
         [
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            "Write-Output hi"
+            "initial:0",
+            "after-fail:7",
+            "after-ok:0",
+            "or:5",
+            "after-group:9",
+        ]
+    );
+    assert_eq!(output.env.get("EXIT_CODE").map(String::as_str), Some("0"));
+
+    let fail_fast = Runner::new()
+        .fail_fast(true)
+        .output(
+            r#"
+            sh -c "exit 4"
+            echo "should-not-run:$EXIT_CODE"
+            "#,
+        )
+        .expect("fail_fast");
+    assert_eq!(fail_fast.code, 4);
+    assert_eq!(
+        fail_fast.env.get("EXIT_CODE").map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(fail_fast.lines(), [] as [String; 0]);
+}
+
+#[test]
+fn if_elseif_else_supports_comparisons_tests_and_commands() {
+    let dir = unique_temp_dir("vrun-if");
+    fs::create_dir_all(dir.join("sub")).expect("create dir");
+    fs::write(dir.join("present.txt"), "ok\n").expect("write file");
+
+    let output = Runner::new()
+        .current_dir(&dir)
+        .output(
+            r#"
+            export ENV="staging"
+            if $ENV == "prod" {
+                echo "prod"
+            } elseif $ENV == "staging" && -f "present.txt" {
+                export CHOSEN="yes"
+                echo "staging-file"
+            } else {
+                echo "other"
+            }
+
+            if false {
+                echo "no"
+            } elif -d "sub" {
+                echo "dir-ok"
+            }
+
+            if -z "" && ! -e "missing.txt" {
+                echo "empty-and-missing"
+            } else if true {
+                echo "unreachable"
+            }
+
+            export COUNT="10"
+            if $COUNT > 2 && $COUNT <= 10 {
+                echo "numeric-ok:$CHOSEN"
+            }
+
+            sh -c "exit 3"
+            if $EXIT_CODE != 0 {
+                echo "caught:$EXIT_CODE"
+            }
+            "#,
+        )
+        .expect("run");
+
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert!(output.is_ok());
+    assert_eq!(
+        output.lines(),
+        [
+            "staging-file",
+            "dir-ok",
+            "empty-and-missing",
+            "numeric-ok:yes",
+            "caught:3",
+        ]
+    );
+    assert_eq!(output.env.get("CHOSEN").map(String::as_str), Some("yes"));
+}
+
+#[test]
+fn if_supports_command_conditions_allman_braces_and_brace_words() {
+    if which("grep").is_none() || which("sh").is_none() {
+        return;
+    }
+
+    let output = Runner::new()
+        .env("ITEM", "alpha")
+        .output(
+            r#"
+            if echo "hello world" | grep -q "world"
+            {
+                echo "cmd-cond-ok"
+            }
+            else
+            {
+                echo "cmd-cond-fail"
+            }
+
+            if ! sh -c "exit 2" {
+                echo "negated-cmd-ok"
+            }
+
+            echo "${UNSET:-fallback}" {} "{a,b}"
+            "#,
+        )
+        .expect("run");
+
+    assert!(output.is_ok());
+    assert_eq!(
+        output.lines(),
+        ["cmd-cond-ok", "negated-cmd-ok", "fallback {} {a,b}"]
+    );
+}
+
+#[test]
+fn exit_builtin_stops_execution_with_code_and_respects_subshells() {
+    if which("sh").is_none() {
+        return;
+    }
+
+    // Explicit exit inside nested if stops remaining lines and && chains.
+    let explicit = Runner::new()
+        .output(
+            r#"
+            echo "before"
+            if true {
+                if true {
+                    exit 42 && echo "never-and"
+                }
+                echo "never-outer-if"
+            }
+            echo "never-after"
+            "#,
+        )
+        .expect("run explicit exit");
+    assert_eq!(explicit.code, 42);
+    assert_eq!(
+        explicit.env.get("EXIT_CODE").map(String::as_str),
+        Some("42")
+    );
+    assert_eq!(explicit.lines(), ["before"]);
+
+    // Bare `exit` uses the previous EXIT_CODE.
+    let bare = Runner::new()
+        .output(
+            r#"
+            sh -c "exit 9"
+            exit
+            echo "skipped"
+            "#,
+        )
+        .expect("run bare exit");
+    assert_eq!(bare.code, 9);
+    assert_eq!(bare.env.get("EXIT_CODE").map(String::as_str), Some("9"));
+    assert_eq!(bare.lines(), [] as [String; 0]);
+
+    // `exit` inside `( ... )` exits only the subshell and sets EXIT_CODE for the parent.
+    let subshell = Runner::new()
+        .output(
+            r#"
+            (echo "in-sub" && exit 6 && echo "never")
+            echo "parent:$EXIT_CODE"
+            "#,
+        )
+        .expect("run subshell exit");
+    assert!(subshell.is_ok());
+    assert_eq!(subshell.lines(), ["in-sub", "parent:6"]);
+}
+
+#[test]
+fn command_substitution_and_bare_or_prefix_assignments_work() {
+    if which("tr").is_none() || which("sh").is_none() {
+        return;
+    }
+
+    let output = Runner::new()
+        .output(
+            r#"
+            MY_VAR="$(echo "whatever")"
+            export UPPER=$(echo "hello" | tr 'a-z' 'A-Z')
+            NESTED="$(echo "outer $(echo "inner")")"
+            LITERAL='$(echo nope)'
+            ESCAPED="\$(echo nope)"
+            if "$(echo ok)" == "ok" {
+                echo "cond-ok"
+            }
+            LOCAL_ONLY="temp" sh -c 'printf "%s\n" "$LOCAL_ONLY"'
+            echo "after:$MY_VAR|$UPPER|$NESTED|$LITERAL|$ESCAPED|${LOCAL_ONLY:-unset}"
+            "#,
+        )
+        .expect("run");
+
+    assert!(output.is_ok());
+    assert_eq!(
+        output.lines(),
+        [
+            "cond-ok",
+            "temp",
+            "after:whatever|HELLO|outer inner|$(echo nope)|$(echo nope)|unset",
+        ]
+    );
+    assert_eq!(
+        output.env.get("MY_VAR").map(String::as_str),
+        Some("whatever")
+    );
+    assert_eq!(output.env.get("UPPER").map(String::as_str), Some("HELLO"));
+    assert_eq!(output.env.get("LOCAL_ONLY"), None);
+
+    let failed_subst = Runner::new()
+        .output(
+            r#"
+            RES="$(echo "partial" && sh -c "exit 5")"
+            echo "res=$RES code=$EXIT_CODE"
+            "#,
+        )
+        .expect("run failed subst");
+    assert!(failed_subst.is_ok());
+    assert_eq!(failed_subst.text().trim(), "res=partial code=5");
+
+    let err = Script::parse("MY_VAR=\"$(echo hi\"").expect_err("unterminated command subst");
+    assert!(matches!(err, Error::Parse { .. }));
+}
+
+#[test]
+fn deeply_nested_scripts_and_conditions_are_rejected() {
+    let deep_groups = format!("{}true{}", "(".repeat(100), ")".repeat(100));
+    assert!(matches!(
+        Script::parse(&deep_groups),
+        Err(Error::Parse { .. })
+    ));
+
+    let deep_subst = format!("echo {}ok{}", "$(".repeat(100), ")".repeat(100));
+    assert!(matches!(
+        Script::parse(&deep_subst),
+        Err(Error::Parse { .. })
+    ));
+
+    let deep_ifs = format!("{}echo ok{}", "if true { ".repeat(100), " }".repeat(100));
+    assert!(matches!(Script::parse(&deep_ifs), Err(Error::Parse { .. })));
+
+    let deep_nots = format!("if {}true {{ echo ok }}", "! ".repeat(100));
+    assert!(matches!(
+        Script::parse(&deep_nots),
+        Err(Error::Parse { .. })
+    ));
+
+    let long_chain = format!("if true{} {{ echo ok }}", " && true".repeat(100));
+    assert!(matches!(
+        Script::parse(&long_chain),
+        Err(Error::Parse { .. })
+    ));
+}
+
+#[test]
+fn debug_output_redacts_environment_secrets() {
+    let secret = "SUPER_SECRET_TOKEN_VALUE_12345";
+    let runner = Runner::new().env_clear().env("API_TOKEN", secret);
+    let runner_dbg = format!("{runner:?}");
+    assert!(!runner_dbg.contains(secret));
+    assert!(runner_dbg.contains("env_count"));
+
+    let out = runner.output("echo hello").expect("run");
+    let out_dbg = format!("{out:?}");
+    assert!(!out_dbg.contains(secret));
+    assert!(out_dbg.contains("env_count"));
+    assert_eq!(out.env.get("API_TOKEN").map(String::as_str), Some(secret));
+}
+
+#[test]
+fn command_name_substitution_executes_only_once() {
+    if which("sh").is_none() || which("cat").is_none() {
+        return;
+    }
+
+    let dir = unique_temp_dir("vrun-subst-once");
+    fs::create_dir_all(&dir).expect("create dir");
+    let count_file = dir.join("count.txt");
+
+    let out = Runner::new()
+        .current_dir(&dir)
+        .output(
+            r#"
+            "$(sh -c 'printf x >> count.txt; printf echo')" single
+            "$(sh -c 'printf x >> count.txt; printf echo')" piped | cat
+            "#,
+        )
+        .expect("run");
+
+    let ticks = fs::read_to_string(&count_file).expect("read count");
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert!(out.is_ok());
+    assert_eq!(out.lines(), ["single", "piped"]);
+    assert_eq!(ticks, "xx");
+}
+
+#[test]
+fn pipeline_explicit_stdout_redirect_writes_to_file_not_downstream() {
+    if which("cat").is_none() {
+        return;
+    }
+
+    let dir = unique_temp_dir("vrun-pipe-redir");
+    fs::create_dir_all(&dir).expect("create dir");
+
+    let out = Runner::new()
+        .current_dir(&dir)
+        .output("echo secret > leaked.txt | cat")
+        .expect("run");
+
+    let file_text = fs::read_to_string(dir.join("leaked.txt")).expect("read file");
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert!(out.is_ok());
+    assert_eq!(file_text, "secret\n");
+    assert_eq!(out.stdout, [] as [u8; 0]);
+}
+
+#[test]
+fn repeated_block_redirects_write_only_to_final_target() {
+    let dir = unique_temp_dir("vrun-multi-redir");
+    fs::create_dir_all(&dir).expect("create dir");
+
+    let out = Runner::new()
+        .current_dir(&dir)
+        .output("(echo hi) > first.txt > second.txt")
+        .expect("run");
+
+    let first = fs::read_to_string(dir.join("first.txt")).expect("read first");
+    let second = fs::read_to_string(dir.join("second.txt")).expect("read second");
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert!(out.is_ok());
+    assert_eq!(first, "");
+    assert_eq!(second, "hi\n");
+}
+
+#[test]
+fn max_output_bytes_bounds_script_capture() {
+    if which("sh").is_none() {
+        return;
+    }
+
+    let out = Runner::new()
+        .max_output_bytes(32)
+        .output(
+            r#"
+            sh -c 'i=0; while [ "$i" -lt 2048 ]; do printf 0123456789abcdef; i=$((i + 1)); done'
+            echo trailing
+            "#,
+        )
+        .expect("run");
+
+    assert!(out.is_ok());
+    assert_eq!(out.stdout.len(), 32);
+}
+
+#[test]
+fn large_integer_comparison_preserves_precision() {
+    let out = Runner::new()
+        .output(
+            r#"
+            if 9007199254740993 == 9007199254740992 {
+                echo "equal-bug"
+            } else {
+                echo "distinct-ok"
+            }
+            "#,
+        )
+        .expect("run");
+
+    assert!(out.is_ok());
+    assert_eq!(out.lines(), ["distinct-ok"]);
+}
+
+#[test]
+fn cd_pwd_and_cwd_builtins_support_relative_parent_dash_and_redirections() {
+    let root = unique_temp_dir("vrun-cd-pwd");
+    let sub_a = root.join("alpha");
+    let sub_b = root.join("beta");
+    let home = root.join("home");
+    fs::create_dir_all(&sub_a).expect("create alpha");
+    fs::create_dir_all(&sub_b).expect("create beta");
+    fs::create_dir_all(&home).expect("create home");
+
+    let canon_root = root.canonicalize().expect("canon root");
+    let canon_a = sub_a.canonicalize().expect("canon a");
+    let canon_b = sub_b.canonicalize().expect("canon b");
+    let canon_home = home.canonicalize().expect("canon home");
+
+    let out = Runner::new()
+        .current_dir(&canon_a)
+        .env("HOME", home.to_string_lossy().as_ref())
+        .output(
+            r#"
+            pwd
+            cwd
+            cd "../beta"
+            CUR_A="$(pwd)"
+            CUR_B="$(cwd)"
+            echo "$CUR_A|$CUR_B|$PWD|$OLDPWD"
+            cd -
+            echo "back:$(pwd)"
+            (cd ".." && echo "subshell:$(pwd)")
+            echo "after-sub:$(pwd)"
+            cd
+            echo "home:$(pwd)"
+            cwd > cwd_out.txt
+            "#,
+        )
+        .expect("run");
+
+    let redirected = fs::read_to_string(canon_home.join("cwd_out.txt")).expect("read cwd_out.txt");
+    let has_tr = which("tr").is_some();
+    let piped = if has_tr {
+        Some(
+            Runner::new()
+                .current_dir(&canon_root)
+                .output("pwd | tr 'a-z' 'A-Z'")
+                .expect("run piped pwd"),
+        )
+    } else {
+        None
+    };
+
+    let missing_err = Runner::new()
+        .current_dir(&canon_root)
+        .output("cd \"./does-not-exist\"")
+        .expect_err("missing cd target should error");
+    let extra_arg_err = Runner::new()
+        .current_dir(&canon_root)
+        .output("pwd extra")
+        .expect_err("pwd with extra arg should error");
+
+    fs::remove_dir_all(&root).expect("cleanup");
+
+    assert!(out.is_ok());
+    assert_eq!(
+        out.lines(),
+        [
+            canon_a.to_string_lossy().as_ref(),
+            canon_a.to_string_lossy().as_ref(),
+            &format!(
+                "{}|{}|{}|{}",
+                canon_b.display(),
+                canon_b.display(),
+                canon_b.display(),
+                canon_a.display()
+            ),
+            &canon_a.to_string_lossy(),
+            &format!("back:{}", canon_a.display()),
+            &format!("subshell:{}", canon_root.display()),
+            &format!("after-sub:{}", canon_a.display()),
+            &format!("home:{}", canon_home.display()),
+        ]
+    );
+    assert_eq!(redirected.trim(), canon_home.to_string_lossy().as_ref());
+
+    if let Some(piped_out) = piped {
+        assert!(piped_out.is_ok());
+        assert_eq!(
+            piped_out.text().trim(),
+            canon_root.to_string_lossy().to_ascii_uppercase()
+        );
+    }
+
+    assert!(matches!(missing_err, Error::Io { .. }));
+    assert!(matches!(extra_arg_err, Error::Builtin { name, .. } if name == "pwd"));
+}
+
+#[test]
+fn pushd_and_popd_manage_directory_stack_and_subshells() {
+    let root = unique_temp_dir("vrun-pushd-popd");
+    let one = root.join("one");
+    let two = one.join("two");
+    let sibling = root.join("sibling");
+    fs::create_dir_all(&two).expect("create two");
+    fs::create_dir_all(&sibling).expect("create sibling");
+
+    let canon_root = root.canonicalize().expect("canon root");
+    let canon_one = one.canonicalize().expect("canon one");
+    let canon_two = two.canonicalize().expect("canon two");
+    let canon_sibling = sibling.canonicalize().expect("canon sibling");
+
+    let out = Runner::new()
+        .current_dir(&canon_root)
+        .output(
+            r#"
+            pushd "one"
+            pushd "two"
+            pushd "../../sibling"
+            pushd
+            (pushd ".." && echo "sub:$(pwd)")
+            echo "parent-cwd:$(cwd)"
+            if true {
+                pushd "../../sibling"
+            } > block.txt
+            popd
+            popd
+            popd
+            popd
+            echo "final:$(pwd)"
+            "#,
+        )
+        .expect("run");
+
+    let block_text = fs::read_to_string(canon_two.join("block.txt")).expect("read block.txt");
+
+    let empty_popd = Runner::new()
+        .current_dir(&canon_root)
+        .output("popd")
+        .expect_err("empty popd should fail");
+    let empty_pushd = Runner::new()
+        .current_dir(&canon_root)
+        .output("pushd")
+        .expect_err("empty 0-arg pushd should fail");
+
+    fs::remove_dir_all(&root).expect("cleanup");
+
+    assert!(out.is_ok());
+    let root_s = canon_root.to_string_lossy();
+    let one_s = canon_one.to_string_lossy();
+    let two_s = canon_two.to_string_lossy();
+    let sib_s = canon_sibling.to_string_lossy();
+    assert_eq!(
+        out.lines(),
+        [
+            format!("{one_s} {root_s}"),
+            format!("{two_s} {one_s} {root_s}"),
+            format!("{sib_s} {two_s} {one_s} {root_s}"),
+            format!("{two_s} {sib_s} {one_s} {root_s}"),
+            format!("{one_s} {two_s} {sib_s} {one_s} {root_s}"),
+            format!("sub:{one_s}"),
+            format!("parent-cwd:{two_s}"),
+            // inside `if true { pushd "../sibling" }`: stack becomes [sib, two, sib, one, root]
+            format!("{two_s} {sib_s} {one_s} {root_s}"),
+            format!("{sib_s} {one_s} {root_s}"),
+            format!("{one_s} {root_s}"),
+            root_s.to_string(),
+            format!("final:{root_s}"),
+        ]
+    );
+    assert_eq!(
+        block_text.trim(),
+        format!("{sib_s} {two_s} {sib_s} {one_s} {root_s}")
+    );
+    assert!(matches!(empty_popd, Error::Builtin { name, .. } if name == "popd"));
+    assert!(matches!(empty_pushd, Error::Builtin { name, .. } if name == "pushd"));
+}
+
+#[test]
+fn fallback_builtins_work_when_path_is_empty() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("vrun-fallbacks");
+    let bin1 = dir.join("bin1");
+    let bin2 = dir.join("bin2");
+    fs::create_dir_all(&bin1).expect("create bin1");
+    fs::create_dir_all(&bin2).expect("create bin2");
+
+    let custom_tool_1 = bin1.join("my-tool");
+    let custom_tool_2 = bin2.join("my-tool");
+    fs::write(&custom_tool_1, "#!/bin/sh\nexit 0\n").expect("write tool1");
+    fs::write(&custom_tool_2, "#!/bin/sh\nexit 0\n").expect("write tool2");
+    fs::set_permissions(&custom_tool_1, fs::Permissions::from_mode(0o755)).expect("chmod1");
+    fs::set_permissions(&custom_tool_2, fs::Permissions::from_mode(0o755)).expect("chmod2");
+
+    let out = Runner::new()
+        .current_dir(&dir)
+        .env("PATH", "")
+        .output(
+            r#"
+            echo "plain"
+            echo -n "no-nl|"
+            echo -e "esc\tok"
+            print "printed"
+            print -n "p-no-nl|"
+            printf '%s=%04d\n' item 7
+            printf '[%s]' a b
+            echo ""
+            echo "from-file" > data.txt
+            cat data.txt
+            cat -n < data.txt
+            cat < (echo "sub-in")
+            echo "piped-cat" | cat
+            X="$(printf '%s' sub)"
+            echo "subst:$X"
+            which echo && echo "unexpected-which"
+            echo "which-empty:$EXIT_CODE"
+            which -s echo || echo "which-silent-miss"
+            cat "missing-file.txt" || echo "cat-miss:$EXIT_CODE"
+            "#,
+        )
+        .expect("run fallbacks");
+
+    assert!(out.is_ok(), "stderr: {}", out.error_text());
+    assert_eq!(
+        out.lines(),
+        [
+            "plain",
+            "no-nl|esc\tok",
+            "printed",
+            "p-no-nl|item=0007",
+            "[a][b]",
+            "from-file",
+            "     1\tfrom-file",
+            "sub-in",
+            "piped-cat",
+            "subst:sub",
+            "which-empty:1",
+            "which-silent-miss",
+            "cat-miss:1",
+        ]
+    );
+    assert!(out.error_text().contains("missing-file.txt"));
+
+    let path_val = format!("{}:{}", bin1.display(), bin2.display());
+    let which_out = Runner::new()
+        .current_dir(&dir)
+        .env("PATH", &path_val)
+        .output(
+            r#"
+            which my-tool
+            which -a my-tool
+            which -s my-tool && echo "silent-ok"
+            "#,
+        )
+        .expect("run which");
+
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert!(which_out.is_ok());
+    assert_eq!(
+        which_out.lines(),
+        [
+            custom_tool_1.to_string_lossy().as_ref(),
+            custom_tool_1.to_string_lossy().as_ref(),
+            custom_tool_2.to_string_lossy().as_ref(),
+            "silent-ok",
         ]
     );
 }
 
 #[test]
-fn bash_inline_passes_the_first_argument_as_dollar_one() {
-    if which("bash").is_none() && !std::path::Path::new("/bin/bash").exists() {
+fn external_executables_take_precedence_over_fallback_builtins() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if which("sh").is_none() {
         return;
     }
 
-    let output = bash::inline("echo \"$1\"", ["hello"])
-        .output()
-        .expect("bash");
-    assert_eq!(output.text().trim(), "hello");
-}
+    let dir = unique_temp_dir("vrun-ext-override");
+    fs::create_dir_all(&dir).expect("create dir");
+    let custom_echo = dir.join("echo");
+    fs::write(&custom_echo, "#!/bin/sh\nprintf 'CUSTOM:%s\\n' \"$*\"\n").expect("write echo");
+    fs::set_permissions(&custom_echo, fs::Permissions::from_mode(0o755)).expect("chmod echo");
 
-#[test]
-fn sh_inline_passes_the_first_argument_as_dollar_one() {
-    if which("sh").is_none() && !std::path::Path::new("/bin/sh").exists() {
-        return;
-    }
+    let out = Runner::new()
+        .env("PATH", dir.to_string_lossy().as_ref())
+        .output("echo hello world")
+        .expect("run overridden echo");
 
-    let output = sh::inline("echo \"$1\"", ["hello"]).output().expect("sh");
-    assert_eq!(output.text().trim(), "hello");
-}
+    fs::remove_dir_all(&dir).expect("cleanup");
 
-#[test]
-fn bash_inline_executes_when_bash_exists() {
-    if which("bash").is_none() && !std::path::Path::new("/bin/bash").exists() {
-        return;
-    }
-
-    let output = bash::inline("echo hi", []).output().expect("bash");
-    assert_eq!(output.text().trim(), "hi");
-}
-
-#[test]
-fn sh_inline_executes_when_sh_exists() {
-    if which("sh").is_none() && !std::path::Path::new("/bin/sh").exists() {
-        return;
-    }
-
-    let output = sh::inline("echo hi", []).output().expect("sh");
-    assert_eq!(output.text().trim(), "hi");
-}
-
-#[test]
-fn deno_file_allows_everything_and_deno_inline_evals() {
-    assert_eq!(
-        args(&deno::file("app.ts", ["--x"])),
-        ["run", "-A", "app.ts", "--x"]
-    );
-    assert_eq!(
-        args(&deno::inline("console.log(1)", [])),
-        ["eval", "console.log(1)"]
-    );
-    assert_eq!(args(&deno::script("app.ts", [])), ["run", "-A", "app.ts"]);
-}
-
-#[test]
-fn python_passes_arguments_after_dash_c() {
-    assert_eq!(
-        args(&python::inline("print(1)", ["a"])),
-        ["-c", "print(1)", "a"]
-    );
-    assert_eq!(args(&python::script("app.py", [])), ["app.py"]);
-    assert!(
-        python::file("app.py", [])
-            .program()
-            .to_string_lossy()
-            .contains("python")
-    );
-}
-
-#[test]
-fn ruby_passes_arguments_after_dash_e() {
-    assert_eq!(args(&ruby::inline("puts 1", ["a"])), ["-e", "puts 1", "a"]);
-    assert_eq!(args(&ruby::file("a.rb", [])), ["a.rb"]);
-}
-
-#[test]
-fn perl_separates_arguments_with_a_double_dash() {
-    assert_eq!(
-        args(&perl::inline("print 1", ["-n"])),
-        ["-e", "print 1", "--", "-n"]
-    );
-    assert_eq!(args(&perl::inline("print 1", [])), ["-e", "print 1", "--"]);
-    assert_eq!(args(&perl::script("a.pl", [])), ["a.pl"]);
-}
-
-#[test]
-fn uv_runs_files_and_writes_inline_source() {
-    assert_eq!(args(&uv::file("app.py", ["a"])), ["run", "app.py", "a"]);
-
-    let command = uv::inline("print(1)\n", []).expect("inline uv");
-    let arguments = args(&command);
-    assert_eq!(arguments[0], "run");
-    assert!(command.temp_file().is_some());
-}
-
-#[test]
-fn php_runs_files_and_writes_inline_source() {
-    assert_eq!(args(&php::file("a.php", ["1"])), ["a.php", "1"]);
-
-    let command = php::inline("<?php echo 1;", []).expect("inline php");
-    let temp = command.temp_file().expect("temp file");
-    assert_eq!(args(&command), [temp.to_string_lossy().into_owned()]);
-}
-
-#[test]
-fn php_inline_adds_the_opening_tag_once() {
-    let command = php::inline("echo 1;", []).expect("inline php");
-    let temp = command.temp_file().expect("temp file");
-    let stored = std::fs::read_to_string(temp).expect("read the temp file");
-    assert!(stored.starts_with("<?php\n"));
-    assert!(stored.contains("echo 1;"));
-    assert_eq!(stored.matches("<?php").count(), 1);
-
-    let command = php::inline(" \n<?php echo 1;", []).expect("inline php");
-    let temp = command.temp_file().expect("temp file");
-    let stored = std::fs::read_to_string(temp).expect("read the temp file");
-    assert!(stored.starts_with("<?php"));
-    assert_eq!(stored.matches("<?php").count(), 1);
-
-    let command = php::inline("<?php echo 1;", []).expect("inline php");
-    let temp = command.temp_file().expect("temp file");
-    let stored = std::fs::read_to_string(temp).expect("read the temp file");
-    assert_eq!(stored, "<?php echo 1;");
-
-    let trailing = " \n<?php echo 1; ?>  ";
-    let command = php::inline(trailing, []).expect("inline php");
-    let temp = command.temp_file().expect("temp file");
-    let stored = std::fs::read_to_string(temp).expect("read the temp file");
-    assert_eq!(stored, "<?php echo 1; ?>  ");
-}
-
-#[test]
-fn fish_runs_files() {
-    assert_eq!(args(&fish::file("a.fish", ["1"])), ["a.fish", "1"]);
-    assert!(fish::inline("echo 1", []).is_ok());
-}
-
-#[test]
-fn nushell_runs_files_through_nu() {
-    let command = nushell::file("a.nu", ["1"]);
-
-    assert_eq!(args(&command), ["a.nu", "1"]);
-    assert!(command.program().to_string_lossy().contains("nu"));
-    assert!(nushell::script("print 1", []).is_ok());
-}
-
-#[test]
-fn zsh_puts_the_script_after_dash_c_and_a_placeholder() {
-    let command = zsh::inline("echo $1", ["hi"]);
-    let arguments = args(&command);
-
-    assert_eq!(
-        &arguments[arguments.len() - 4..],
-        ["-c", "echo $1", "zsh", "hi"]
-    );
-
-    let file = zsh::file("a.zsh", ["1"]);
-    assert_eq!(
-        args(&file),
-        ["--no-rcs", "-e", "-o", "pipefail", "a.zsh", "1"]
-    );
-}
-
-#[test]
-fn lua_passes_arguments_after_dash_e() {
-    assert_eq!(
-        args(&lua::inline("print(1)", ["a"])),
-        ["-e", "print(1)", "a"]
-    );
-    assert_eq!(args(&lua::file("a.lua", [])), ["a.lua"]);
-}
-
-#[test]
-fn r_runs_through_rscript_and_writes_inline_source() {
-    let command = r::file("a.R", ["1"]);
-    assert_eq!(args(&command), ["a.R", "1"]);
-    assert!(command.program().to_string_lossy().contains("Rscript"));
-
-    let command = r::inline("print(1)\n", []).expect("inline R");
-    assert!(command.temp_file().is_some());
-    assert!(command.program().to_string_lossy().contains("Rscript"));
-}
-
-#[test]
-fn julia_separates_arguments_with_a_double_dash() {
-    assert_eq!(
-        args(&julia::inline("println(1)", ["--help"])),
-        ["-e", "println(1)", "--", "--help"]
-    );
-    assert_eq!(args(&julia::script("a.jl", [])), ["a.jl"]);
-}
-
-#[test]
-fn elixir_separates_arguments_with_a_double_dash() {
-    assert_eq!(
-        args(&elixir::inline("IO.puts(1)", [])),
-        ["-e", "IO.puts(1)", "--"]
-    );
-}
-
-#[test]
-fn awk_uses_f_for_a_file_and_a_positional_program() {
-    assert_eq!(
-        args(&awk::file("a.awk", ["in.txt"])),
-        ["-f", "a.awk", "in.txt"]
-    );
-    assert_eq!(
-        args(&awk::inline("BEGIN { }", ["in.txt"])),
-        ["BEGIN { }", "in.txt"]
-    );
-}
-
-#[test]
-fn dart_runs_files_and_writes_inline_source() {
-    assert_eq!(args(&dart::file("a.dart", ["1"])), ["run", "a.dart", "1"]);
-
-    let command = dart::inline("void main() {}\n", []).expect("inline Dart");
-    let arguments = args(&command);
-    assert_eq!(arguments[0], "run");
-    assert!(command.temp_file().is_some());
-}
-
-#[test]
-fn tcl_runs_through_tclsh() {
-    let command = tcl::file("a.tcl", ["1"]);
-
-    assert_eq!(args(&command), ["a.tcl", "1"]);
-    assert!(command.program().to_string_lossy().contains("tclsh"));
-    assert!(tcl::inline("puts 1", []).is_ok());
-}
-
-#[test]
-fn groovy_separates_arguments_with_a_double_dash() {
-    assert_eq!(
-        args(&groovy::inline("println 1", ["-h"])),
-        ["-e", "println 1", "--", "-h"]
-    );
-}
-
-#[test]
-fn racket_separates_arguments_with_a_double_dash() {
-    assert_eq!(
-        args(&racket::inline("(+ 1 1)", ["--help"])),
-        ["-e", "(+ 1 1)", "--", "--help"]
-    );
-}
-
-#[test]
-fn bash_inline_with_shell_args_drops_the_default_prefix() {
-    let command = bash::inline_with_shell_args("echo hi", ["-e"], ["x"]);
-    let arguments = args(&command);
-
-    assert_eq!(arguments, ["-e", "-c", "echo hi", "bash", "x"]);
-    assert!(!arguments.iter().any(|argument| argument == "--noprofile"));
-}
-
-#[test]
-fn bash_file_with_shell_args_appends_the_path_and_arguments() {
-    let command = bash::file_with_shell_args("a.sh", [], ["x"]);
-
-    assert_eq!(args(&command), ["a.sh", "x"]);
-}
-
-#[test]
-fn deno_file_with_shell_args_replaces_run_and_allow() {
-    let command = deno::file_with_shell_args("app.ts", ["run"], ["--x"]);
-    let arguments = args(&command);
-
-    assert_eq!(arguments, ["run", "app.ts", "--x"]);
-    assert!(!arguments.iter().any(|argument| argument == "-A"));
+    assert!(out.is_ok());
+    assert_eq!(out.lines(), ["CUSTOM:hello world"]);
 }

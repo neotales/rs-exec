@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["exec", "exec-script"]
+members = ["exec", "run-script", "exec-script"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

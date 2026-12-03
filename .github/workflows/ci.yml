@@ -1,9 +1,9 @@
 name: ci
 
-# One repository, a virtual workspace with two crates: `exec/` is
-# `neotales-exec` and `exec-script/` is `neotales-exec-script`. The virtual manifest means
-# Cargo's default members are every member, so no command needs `--workspace` to
-# reach both crates.
+# One repository, a virtual workspace with three crates: `exec/` is
+# `neotales-exec`, `run-script/` is `neotales-run-script`, and `exec-script/`
+# is `neotales-exec-script`. The virtual manifest means Cargo's default members
+# are every member, so no command needs `--workspace` to reach all crates.
 
 on:
   push:

@@ -1,6 +1,7 @@
 # neotales-exec
 
-Runs external programs and pipelines with owned, chainable commands and no shell.
+Runs external programs and pipelines with owned, chainable commands modelled after
+`std::process::Command` and no shell.
 
 By [x0craft](https://github.com/x0craft).
 
@@ -17,7 +18,8 @@ cargo add neotales-exec
 ## What you can do 🚀
 
 **Build a command, run it, read the result.** `output()` captures stdout and stderr and leaves
-stdin empty. A non-zero exit is data, not an error. `is_ok` and `to_error` decide what it means.
+stdin empty unless configured with `.stdin(...)`. A non-zero exit is data, not an error.
+`is_ok` and `to_error` decide what it means.
 
 ```rust,no_run
 use neotales_exec::Command;
@@ -35,6 +37,24 @@ use neotales_exec::Command;
 
 let out = Command::parse("echo 'hello world'").unwrap().output().unwrap();
 assert_eq!(out.lines(), ["hello world"]);
+```
+
+**Inspect and shape commands like `std::process::Command`.** Configure `env`, `envs`, `env_remove`,
+`env_clear`, `current_dir`, `stdin`, `stdout`, and `stderr`, and inspect them with `get_program`,
+`get_args`, `get_envs`, `get_env`, and `get_current_dir`.
+
+```rust
+use std::process::Stdio;
+use neotales_exec::Command;
+
+let cmd = Command::new("env")
+    .env("MODE", "test")
+    .current_dir(".")
+    .stdout(Stdio::piped());
+
+assert_eq!(cmd.get_program(), "env");
+assert_eq!(cmd.get_env("MODE"), Some(std::ffi::OsStr::new("test")));
+assert_eq!(cmd.get_current_dir(), Some(std::path::Path::new(".")));
 ```
 
 **Pipe stages.** Every stage starts before the first wait, so a full pipe buffer cannot deadlock.
@@ -57,40 +77,47 @@ assert_eq!(out.text(), "Hello World\n");
 assert_eq!(out.stages.len(), 3);
 ```
 
-**Choose what the process sees.** `run()` inherits stdin, stdout, and stderr, `quiet()` discards
-all three, and `output()` captures. Each still reports the exit code.
+**Choose what the process sees.** `exec()` keeps `std::process::Command` defaults or whatever you
+configured via `.stdin()`, `.stdout()`, and `.stderr()`, `run()` inherits all three, `quiet()`
+discards all three, `output()` captures, and `spawn()` / `status()` expose the standard handle and
+exit status directly.
 
 ```rust,no_run
 use neotales_exec::Command;
 
-let status = Command::new("make").arg("test").run().unwrap();
+let status = Command::new("make").arg("test").exec().unwrap();
 status.to_error().unwrap();
 ```
 
-**Log every spawn.** The hook fires once per process, immediately before it starts, and gets a
-snapshot with no environment in it. A command's own hook runs before the package hook.
+**Log every spawn with disposable handles.** `add_logger` attaches a global or per-command hook that
+fires once per process, immediately before it starts, and gets a snapshot with no environment in it.
+Call `.detach()` on the returned `LoggerHandle` to stop intercepting future spawns.
 
 ```rust
-use neotales_exec::{Command, CommandView, set_logger};
+use neotales_exec::{Command, CommandView, add_logger};
 
-set_logger(|view: &CommandView| {
+let handle = add_logger(|view: &CommandView| {
     eprintln!("run {}", view.program.to_string_lossy());
 });
 
-let command = Command::new("echo")
-    .arg("hello")
-    .logger(|view: &CommandView| eprintln!("about to run {:?}", view.args));
+let mut command = Command::new("echo").arg("hello");
+let cmd_handle = command.add_logger(|view: &CommandView| {
+    eprintln!("about to run {:?}", view.args);
+});
 
-// Nothing runs until output(), run() or quiet() is called, and this one logs nothing.
+cmd_handle.detach();
+handle.detach();
+
+// Nothing runs until output(), exec(), run(), quiet(), spawn(), or status() is called.
 let _command = command.disable_logger();
 ```
 
-**Resolve a tool by name.** `find` checks the registered environment variable, then an explicit
-path, then the per-platform candidates. `which` searches `PATH` and requires the executable bit on
-Unix.
+**Resolve tools by name or pattern.** `find` checks the registered environment variable, then an
+explicit path, then the per-platform candidates. `which` searches `PATH` and requires the executable
+bit on Unix, and `which_all` returns every match for a name or glob pattern.
 
 ```rust
-use neotales_exec::{Executable, find, register, which};
+use neotales_exec::{Executable, find, register, which, which_all};
 
 register(
     "mytool",
@@ -105,6 +132,7 @@ register(
 // Err when nothing matches, and the caller decides what to fall back to.
 let _ = find("mytool", None);
 let _ = which("sh");
+let _ = which_all("sh*", None);
 ```
 
 ## Licence

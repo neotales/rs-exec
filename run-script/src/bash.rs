@@ -105,6 +105,14 @@ pub fn script<'a>(text: &str, args: impl IntoIterator<Item = &'a str>) -> Comman
 fn resolve_script_file(path: &str) -> String {
     use std::path::Path;
 
+    // A non-WSL bash uses Windows paths directly, so leave relative paths untouched.
+    if !neotales_exec::find(NAME, None)
+        .as_deref()
+        .is_ok_and(contains_system32)
+    {
+        return path.to_owned();
+    }
+
     let absolute = if Path::new(path).is_absolute() {
         path.to_owned()
     } else {
@@ -113,14 +121,6 @@ fn resolve_script_file(path: &str) -> String {
             |directory| directory.join(path).to_string_lossy().into_owned(),
         )
     };
-
-    // A missing result means the fallback `bash`, which is not the WSL one.
-    if !neotales_exec::find(NAME, None)
-        .as_deref()
-        .is_ok_and(contains_system32)
-    {
-        return absolute;
-    }
 
     let rewritten = absolute.replace('\\', "/");
     let bytes = rewritten.as_bytes();

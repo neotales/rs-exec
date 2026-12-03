@@ -1,0 +1,35 @@
+{
+  "name": "vrun-syntax",
+  "displayName": "Vrun Script (.vrun)",
+  "description": "Syntax highlighting for portable .vrun command scripts with gotmpl and dotenv support",
+  "version": "0.0.1",
+  "publisher": "neotales",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "vrun",
+        "aliases": [
+          "Vrun",
+          "vrun"
+        ],
+        "extensions": [
+          ".vrun"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vrun",
+        "scopeName": "source.vrun",
+        "path": "../vrun.tmLanguage.json"
+      }
+    ]
+  }
+}

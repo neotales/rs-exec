@@ -1,12 +1,11 @@
 # neotales-exec-script
 
-Builds `neotales-exec` commands for script runtimes.
+Portable command script parser and runner (`.vrun`) built on `neotales-exec`, `neotales-args`,
+`neotales-env`, `neotales-dotenv`, `neotales-sprig`, and `neotales-gotmpl`.
 
 By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-exec)
-
-<!-- badges: crates.io, docs.rs, CI. Add once the first version exists. -->
 
 ## Install 📦
 
@@ -14,111 +13,168 @@ By [x0craft](https://github.com/x0craft).
 cargo add neotales-exec-script
 ```
 
-## What you can do 🧰
+## What you can do 🚀
 
-**Get the arguments the runtime expects.** Each module knows how its runtime wants a file or a
-piece of source, so the caller never spells out `-c`, `--file`, or `run`. `bash::inline` and
-`sh::inline` pass a `$0` placeholder before your arguments, so the first one reaches the script as
-`$1`.
-
-```rust
-use neotales_exec_script::{bash, node};
-
-let command = bash::inline("echo hi", []);
-assert_eq!(command.arguments()[4], "-c");
-
-let command = node::file("app.js", ["--watch"]);
-assert_eq!(command.arguments(), ["app.js", "--watch"]);
-```
-
-**Give it a string and let it choose.** `script` treats a single line that ends in a known extension
-as a file and runs anything else inline. A line with a `\n` in it is always source.
-
-```rust
-use neotales_exec_script::{bash, cmd, golang};
-
-assert_eq!(bash::script("build.sh", []).arguments()[4], "build.sh");
-assert_eq!(bash::script("echo hi", []).arguments()[5], "echo hi");
-assert_eq!(cmd::script("setup.bat", []).arguments()[2], "setup.bat");
-assert_eq!(golang::script("main.go", []).unwrap().arguments()[1], "main.go");
-```
-
-**Run it in the terminal, or capture it.** `run` inherits stdin, stdout, and stderr; `output` is the
-constructor that captures.
+**Run portable scripts without a system shell.** Scripts run directly through `neotales-exec` and
+support pipelines (`|`), short-circuiting boolean chains (`&&`, `||`), parenthesized subshell
+groups `( ... )`, bash-style `\` line continuations, single/double quotes, `$VAR` / `${VAR}`
+expansion, bare and command-scoped assignments (`MY_VAR="$(echo "whatever")"`), `$( ... )` command
+substitution, `if` / `elseif` (`elif`, `else if`) / `else` blocks with `{ }`, file redirections
+(`>`, `>>`, `2>`, `2>>`, `<`), and `< (command)` input substitution.
 
 ```rust,no_run
-use neotales_exec_script::bash;
+use neotales_exec_script::Runner;
 
-bash::inline("echo hi", [])
+let out = Runner::new()
+    .output(
+        r#"
+        MY_VAR="$(echo "hello")"
+        if -n "$MY_VAR" && $EXIT_CODE == 0 {
+            (echo "$MY_VAR world" && echo "done") | grep "world"
+        } elseif -f "fallback.txt" {
+            cat fallback.txt
+        } else {
+            exit 1
+        }
+        "#,
+    )
+    .unwrap();
+
+assert!(out.is_ok());
+assert_eq!(out.text().trim(), "hello world");
+```
+
+**Built-in directory, environment, and control commands.** Scripts always provide in-process
+builtins that work identically across Linux, macOS, and Windows:
+
+| Builtin | Behaviour |
+| --- | --- |
+| `export KEY=VAL ...` | Sets script environment variables (supports `$VAR` and `$( ... )`). |
+| `unset KEY ...` | Removes script environment variables (case-insensitive on Windows). |
+| `dotenv PATH ...` | Loads `.env` files relative to the script directory via `neotales-dotenv`. |
+| `cd [DIR \| -]` | Changes script directory (`../path`, `HOME` when omitted, `OLDPWD` with `-`). Updates `PWD` and `OLDPWD`. |
+| `pwd` / `cwd` | Prints the current script working directory (supports `>`, `\|`, `$( ... )`). |
+| `pushd [DIR]` / `popd` | Pushes/swaps or pops directories on an isolated per-subshell stack and prints it. |
+| `exit [CODE]` | Exits the current script or `( ... )` subshell with `CODE` (defaults to `EXIT_CODE`). |
+
+**Portable fallback utilities when missing from `PATH`.** If `echo`, `cat`, `print`, `printf`, or
+`which` is not found on the active script `PATH`, `neotales-exec-script` automatically runs a
+built-in portable implementation instead. Any matching executable present on `PATH` still takes
+precedence.
+
+- `echo` (`-n`, `-e`, `-E`, combined flags, `\c`, `\0NNN`, `\xHH`)
+- `print` (`-n`, `-r`, `--`)
+- `printf` (`FORMAT` repetition, widths/precisions including `*`, `%s`, `%b`, `%c`, `%d`/`%i`, `%u`/`%o`/`%x`/`%X`, `%f`/`%F`/`%e`/`%E`/`%g`/`%G`)
+- `cat` (files, `-`, `< file`, `< (cmd)`, pipes, `-n`, `-b`, `-s`, `-E`, `--`)
+- `which` (`-a`, `-s`, `--`, honours script `PATH` and `PATHEXT` on Windows)
+
+```rust
+use neotales_exec_script::Runner;
+
+let out = Runner::new()
+    .env("PATH", "")
+    .output(
+        r#"
+        MSG="$(printf '%s=%04d' item 7)"
+        echo "$MSG" | cat -n
+        "#,
+    )
+    .unwrap();
+
+assert!(out.is_ok());
+assert_eq!(out.lines(), ["     1\titem=0007"]);
+```
+
+**Windows Git/OpenSSH `PATH` ordering.** On Windows, `Runner::new()` checks whether
+`C:\Program Files\Git\usr\bin` exists on disk and ensures it is included in `PATH` **after** any
+OpenSSH directory (system-installed `OpenSSH` or an existing `PATH` entry) so Windows OpenSSH
+takes precedence over Git's bundled `ssh`.
+
+**Expressive conditionals and automatic `EXIT_CODE`.** `EXIT_CODE` is updated automatically after
+every completed command and line. `if` / `elseif` / `else` conditions support:
+
+- Boolean literals: `true`, `false`
+- Unary file/string tests: `-e` (exists), `-f` (file), `-d` (dir), `-z` (empty), `-n` (non-empty)
+- Exact comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (`i128`, finite `f64`, or lexicographical string)
+- Logical combinators and grouping: `!`, `&&`, `||`, `( ... )`
+- Command/pipeline conditions (`0` = true)
+
+Enable `Runner::fail_fast(true)` to stop after the first failing top-level statement.
+
+**Load `.env` files in-process.** The `dotenv` builtin reads a `.env` file via `neotales-dotenv`,
+expands unquoted and double-quoted references against the script environment, and exports the
+values to later commands.
+
+```rust,no_run
+use neotales_exec_script::Runner;
+
+let out = Runner::new()
     .current_dir(".")
-    .env("MODE", "test")
-    .run()
+    .output(
+        r#"
+        dotenv ".env"
+        echo "$APP_NAME"
+        "#,
+    )
     .unwrap();
+assert!(out.is_ok());
 ```
 
-**Replace the default shell flags.** `inline_with_shell_args` and `file_with_shell_args` swap the
-prefix that `bash`, `sh`, `zsh`, `powershell`, `pwsh`, `cmd`, and `deno` add by default. The rest of
-the argument shape stays.
+**Target platforms with Go templates and Sprig helpers.** Scripts containing `{{ ... }}` are
+pre-rendered with `neotales-gotmpl` and `neotales-sprig`. The default model exposes `.env`,
+`.os.platform`, `.os.arch`, `.os.family`, `.os.exe_suffix`, `.os.dll_suffix`, `.os.path_sep`,
+`.os.is_windows`, `.os.is_linux`, `.os.is_macos`, `.os.is_unix`, `.cwd`, `.args`, and
+`neotales-args`-parsed `.flags` and `.positional`, plus any custom entries added via
+`Runner::data`. Use `Runner::templates(false)` to disable template rendering.
+
+Because templates render `.vrun` source before parsing, pass untrusted values as runtime
+environment variables (`$VAR`) or positional arguments (`$1`) rather than interpolating them via
+`{{ ... }}`.
+
+**Pass and parse CLI arguments with `neotales-args`.** Use `Runner::arg`, `Runner::args`, or
+`Runner::args_line` to populate `$1`, `$2`, ..., `.args`, `.flags`, and `.positional`, or use the
+re-exported `split_args` and `parse_args` helpers directly.
 
 ```rust
-use neotales_exec_script::bash;
+use neotales_exec_script::Runner;
 
-let command = bash::inline_with_shell_args("echo hi", ["-e"], []);
-assert!(!command.arguments().iter().any(|argument| argument == "--noprofile"));
-assert!(command.arguments().iter().any(|argument| argument == "-e"));
-```
-
-**Chain into another command.** A command from this crate is a `neotales_exec::Command`, so it pipes
-without leaving the type.
-
-```rust,no_run
-use neotales_exec::Command;
-use neotales_exec_script::bash;
-
-let output = bash::inline("echo Hello World", [])
-    .pipe(Command::new("grep").arg("Hello"))
-    .output()
+let rendered = Runner::new()
+    .env("MODE", "release")
+    .render(
+        r#"
+        {{- if eq .os.platform "windows" -}}
+        echo "running on windows {{ .env.MODE | upper }}"
+        {{- else -}}
+        echo "running on {{ .os.platform }}/{{ .os.arch }} {{ .env.MODE | upper }}"
+        {{- end -}}
+        "#,
+    )
     .unwrap();
-assert_eq!(output.text(), "Hello World\n");
+
+assert!(rendered.contains("RELEASE"));
 ```
 
-**Pass source on the runtime's own flag.** Python, Ruby, Deno, Lua, Julia, Elixir, Groovy, Racket,
-and zsh take it there, and Perl keeps a `--` so a leading dash reaches `@ARGV` instead of perl
-itself.
+**Bounded capture and redacted diagnostics.** Use `Runner::max_output_bytes` to cap captured
+`stdout` and `stderr` bytes while continuing to drain subprocess pipes, and format `Runner` or
+`ScriptOutput` safely with `{:?}` without exposing environment values.
+
+**Default `.vrun` extension (configurable).** `Runner::run_script` and `Runner::output_script`
+treat single-line inputs ending in `.vrun` as file paths, and callers can override the extension
+with `Runner::extension(".myext")`.
 
 ```rust
-use neotales_exec_script::{perl, python};
+use neotales_exec_script::Runner;
 
-let command = python::inline("print(1)", ["a"]);
-assert_eq!(command.arguments(), ["-c", "print(1)", "a"]);
-
-let command = perl::inline("print 1", ["-n"]);
-assert_eq!(command.arguments(), ["-e", "print 1", "--", "-n"]);
+let runner = Runner::new().extension(".custom");
+assert_eq!(runner.get_extension(), ".custom");
+assert!(runner.is_script_file("deploy.custom"));
+assert!(!runner.is_script_file("echo hi"));
 ```
 
-**Run inline source through a private file.** `golang`, `dotnet`, `uv`, `php`, `fish`, `nushell`,
-`dart`, `r`, and `tcl` cannot take the source on a flag without losing the caller's arguments, so
-they write a fresh private file in the user's directory and run that. The command records the path,
-the file stays there, and every other module writes nothing.
+## Syntax Highlighting 🎨
 
-On Windows, privacy relies on the per-user `LocalAppData` directory and reparse-point refusal, not a custom ACL.
-
-```rust
-use neotales_exec_script::{dotnet, golang};
-
-let go = golang::inline("package main\nfunc main() {}\n", []).unwrap();
-assert!(go.temp_file().is_some());
-
-let cs = dotnet::inline("System.Console.WriteLine(1);", []).unwrap();
-assert!(cs.temp_file().is_some());
-```
-
-**Runtime modules.** `bash`, `sh`, `zsh`, `fish`, `node`, `bun`, `deno`, `golang`, `dotnet`,
-`powershell`, `pwsh`, `cmd`, `python`, `ruby`, `perl`, `lua`, `uv`, `php`, `julia`, `elixir`,
-`groovy`, `racket`, `dart`, `r`, `tcl`, `awk`, and `nushell`. Each one resolves its executable
-through `neotales_exec::find`, so an environment variable such as `RUN_NODE_EXE` overrides the
-search, and a missing runtime falls back to the bare program name. Three modules run an executable
-with a different name: `nushell` runs `nu`, `r` runs `Rscript`, and `tcl` runs `tclsh`.
+Editor grammars for `.vrun` (`TextMate` / VS Code, Vim / Neovim) live in
+[`syntaxes/`](syntaxes/README.md).
 
 ## Licence
 
