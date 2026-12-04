@@ -140,4 +140,4 @@ executable with a different name: `nushell` runs `nu`, `r` runs `Rscript`, and `
 
 ## Licence
 
-[MIT](../LICENSE.md)
+[MIT](LICENSE.md)

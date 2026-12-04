@@ -11,17 +11,16 @@ on:
     # until the work lands. Path filters below still apply.
     branches:
       - "**"
-    paths:
+    paths: &manifests
       - "Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"
+      - "exec/Cargo.toml"
+      - "run-script/Cargo.toml"
+      - "exec-script/Cargo.toml"
       - ".github/workflows/audit.yml"
   pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "deny.toml"
-      - ".github/workflows/audit.yml"
+    paths: *manifests
   workflow_dispatch:
 
 permissions:

@@ -137,4 +137,4 @@ let _ = which_all("sh*", None);
 
 ## Licence
 
-[MIT](../LICENSE.md)
+[MIT](LICENSE.md)

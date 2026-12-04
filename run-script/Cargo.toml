@@ -1,6 +1,6 @@
 [package]
 name = "neotales-run-script"
-description = "Build neotales-exec commands for bash, brush, sh, node, bun, Go, .NET, PowerShell and cmd scripts"
+description = "Build neotales-exec commands for 28 shell and scripting runtimes including bash, sh, node, Python, Go, .NET, and PowerShell"
 version = "0.0.0-alpha.0"
 edition = "2024"
 rust-version = "1.100"

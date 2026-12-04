@@ -7,6 +7,8 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-exec)
 
+<!-- badges: crates.io, docs.rs, CI. Add once the first version exists. -->
+
 ## Install 📦
 
 ```sh
@@ -17,9 +19,9 @@ cargo add neotales-exec-script
 
 **Run portable scripts without a system shell.** Scripts run directly through `neotales-exec` and
 support pipelines (`|`), short-circuiting boolean chains (`&&`, `||`), parenthesized subshell
-groups `( ... )`, bash-style `\` line continuations, single/double quotes, `$VAR` / `${VAR}`
+groups `( ... )`, bash-style `\` line continuations, single and double quotes, `$VAR` / `${VAR}`
 expansion, bare and command-scoped assignments (`MY_VAR="$(echo "whatever")"`), `$( ... )` command
-substitution, `if` / `elseif` (`elif`, `else if`) / `else` blocks with `{ }`, file redirections
+substitution, `if`, `elseif` (`elif`, `else if`), and `else` blocks with `{ }`, file redirections
 (`>`, `>>`, `2>`, `2>>`, `<`), and `< (command)` input substitution.
 
 ```rust,no_run
@@ -53,8 +55,8 @@ builtins that work identically across Linux, macOS, and Windows:
 | `unset KEY ...` | Removes script environment variables (case-insensitive on Windows). |
 | `dotenv PATH ...` | Loads `.env` files relative to the script directory via `neotales-dotenv`. |
 | `cd [DIR \| -]` | Changes script directory (`../path`, `HOME` when omitted, `OLDPWD` with `-`). Updates `PWD` and `OLDPWD`. |
-| `pwd` / `cwd` | Prints the current script working directory (supports `>`, `\|`, `$( ... )`). |
-| `pushd [DIR]` / `popd` | Pushes/swaps or pops directories on an isolated per-subshell stack and prints it. |
+| `pwd` and `cwd` | Prints the current script working directory (supports `>`, `\|`, `$( ... )`). |
+| `pushd [DIR]` / `popd` | Pushes, swaps, or pops directories on an isolated per-subshell stack and prints it. |
 | `exit [CODE]` | Exits the current script or `( ... )` subshell with `CODE` (defaults to `EXIT_CODE`). |
 
 **Portable fallback utilities when missing from `PATH`.** If `echo`, `cat`, `print`, `printf`, or
@@ -64,7 +66,7 @@ precedence.
 
 - `echo` (`-n`, `-e`, `-E`, combined flags, `\c`, `\0NNN`, `\xHH`)
 - `print` (`-n`, `-r`, `--`)
-- `printf` (`FORMAT` repetition, widths/precisions including `*`, `%s`, `%b`, `%c`, `%d`/`%i`, `%u`/`%o`/`%x`/`%X`, `%f`/`%F`/`%e`/`%E`/`%g`/`%G`)
+- `printf` (`FORMAT` repetition, widths and precisions including `*`, `%s`, `%b`, `%c`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`, `%f`, `%F`, `%e`, `%E`, `%g`, `%G`)
 - `cat` (files, `-`, `< file`, `< (cmd)`, pipes, `-n`, `-b`, `-s`, `-E`, `--`)
 - `which` (`-a`, `-s`, `--`, honours script `PATH` and `PATHEXT` on Windows)
 
@@ -85,19 +87,19 @@ assert!(out.is_ok());
 assert_eq!(out.lines(), ["     1\titem=0007"]);
 ```
 
-**Windows Git/OpenSSH `PATH` ordering.** On Windows, `Runner::new()` checks whether
+**Windows Git and OpenSSH `PATH` ordering.** On Windows, `Runner::new()` checks whether
 `C:\Program Files\Git\usr\bin` exists on disk and ensures it is included in `PATH` **after** any
 OpenSSH directory (system-installed `OpenSSH` or an existing `PATH` entry) so Windows OpenSSH
 takes precedence over Git's bundled `ssh`.
 
-**Expressive conditionals and automatic `EXIT_CODE`.** `EXIT_CODE` is updated automatically after
-every completed command and line. `if` / `elseif` / `else` conditions support:
+**Conditionals and automatic `EXIT_CODE`.** `EXIT_CODE` is updated automatically after
+every completed command and line. `if`, `elseif`, and `else` conditions support:
 
 - Boolean literals: `true`, `false`
-- Unary file/string tests: `-e` (exists), `-f` (file), `-d` (dir), `-z` (empty), `-n` (non-empty)
+- Unary file and string tests: `-e` (exists), `-f` (file), `-d` (dir), `-z` (empty), `-n` (non-empty)
 - Exact comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (`i128`, finite `f64`, or lexicographical string)
 - Logical combinators and grouping: `!`, `&&`, `||`, `( ... )`
-- Command/pipeline conditions (`0` = true)
+- Command and pipeline conditions (`0` = true)
 
 Enable `Runner::fail_fast(true)` to stop after the first failing top-level statement.
 
@@ -171,11 +173,11 @@ assert!(runner.is_script_file("deploy.custom"));
 assert!(!runner.is_script_file("echo hi"));
 ```
 
-## Syntax Highlighting 🎨
+## Syntax highlighting 🎨
 
-Editor grammars for `.vrun` (`TextMate` / VS Code, Vim / Neovim) live in
+Editor grammars for `.vrun` (`TextMate`, VS Code, Vim, and Neovim) live in
 [`syntaxes/`](syntaxes/README.md).
 
 ## Licence
 
-[MIT](../LICENSE.md)
+[MIT](LICENSE.md)

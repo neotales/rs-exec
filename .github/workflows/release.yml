@@ -159,6 +159,20 @@ jobs:
           if tag != expected:
               print(f"::error::tag {tag} does not match {expected}")
               sys.exit(1)
+
+          for dep_crate, path in (
+              ("neotales-run-script", "run-script/Cargo.toml"),
+              ("neotales-exec-script", "exec-script/Cargo.toml"),
+          ):
+              with open(path, "rb") as handle:
+                  dep = tomllib.load(handle).get("dependencies", {}).get("neotales-exec")
+              dep_ver = dep.get("version") if isinstance(dep, dict) else dep if isinstance(dep, str) else None
+              if not isinstance(dep_ver, str) or dep_ver.lstrip("=") != versions["neotales-exec"]:
+                  print(
+                      f"::error::{path} dependencies.neotales-exec version ({dep_ver!r}) "
+                      f"does not match neotales-exec ({versions['neotales-exec']})"
+                  )
+                  sys.exit(1)
           PY
 
   publish:
@@ -227,14 +241,56 @@ jobs:
             [ "$code" = "200" ]
           }
 
+          index_lag_for_exec() {
+            local output="$1"
+            if printf '%s\n' "$output" | grep -F 'no matching package named `neotales-exec` found' >/dev/null; then
+              return 0
+            fi
+            if printf '%s\n' "$output" | grep -F 'failed to select a version for the requirement' >/dev/null \
+              && printf '%s\n' "$output" | grep -F "candidate versions found which didn't match" >/dev/null \
+              && { printf '%s\n' "$output" | grep -F '`neotales-exec = ' >/dev/null \
+                || printf '%s\n' "$output" | grep -F '`neotales-exec`' >/dev/null; }; then
+              return 0
+            fi
+            return 1
+          }
+
           publish_crate() {
-            local package="$1" manifest="$2" version
+            local package="$1" manifest="$2" version attempt output status
             version=$(version_of "$manifest")
             if registry_has "$package" "$version"; then
               echo "$package $version is already on crates.io; not publishing again"
               return 0
             fi
-            cargo publish -p "$package" --locked
+            for attempt in $(seq 1 15); do
+              set +e
+              output=$(cargo publish -p "$package" --locked 2>&1)
+              status=$?
+              set -e
+              printf '%s\n' "$output"
+              if [ "$status" -eq 0 ]; then
+                echo "uploaded $package $version"
+                return 0
+              fi
+              if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
+                echo "$package $version already uploaded; not publishing again"
+                return 0
+              fi
+              if printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
+                echo "rate-limited publishing $package (attempt $attempt); waiting 20s"
+                sleep 20
+                continue
+              fi
+              if [ "$package" != "neotales-exec" ] && index_lag_for_exec "$output"; then
+                echo "neotales-exec index lag publishing $package (attempt $attempt); waiting 20s"
+                sleep 20
+                continue
+              fi
+              echo "publish of $package failed for a reason other than rate limiting or neotales-exec index lag"
+              return 1
+            done
+            echo "publish of $package did not succeed after retries"
+            return 1
           }
 
           # exec first: the script crates' packaged manifests name it by version, and
