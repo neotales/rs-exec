@@ -116,14 +116,14 @@ dependencies = [
 
 [[package]]
 name = "neotales-exec"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "neotales-args",
 ]
 
 [[package]]
 name = "neotales-exec-script"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "neotales-args",
  "neotales-dotenv",
@@ -141,7 +141,7 @@ checksum = "9a08406b6043f4ecea269cd4ef3e7e59a303cf7b0bb9a9d0d08ef9a5ae5187ee"
 
 [[package]]
 name = "neotales-run-script"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "getrandom",
  "neotales-exec",
