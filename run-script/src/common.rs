@@ -48,7 +48,7 @@ pub(crate) fn temp_file(script: &str, extension: &str) -> io::Result<PathBuf> {
 
 fn random_name() -> io::Result<String> {
     let mut bytes = [0_u8; 16];
-    getrandom::getrandom(&mut bytes).map_err(io::Error::other)?;
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
     let mut name = String::with_capacity(32);
     for byte in bytes {
         write!(name, "{byte:02x}").expect("writing to a string cannot fail");
