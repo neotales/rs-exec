@@ -1,13 +1,156 @@
 //! Pipelines: several processes with each stage's stdout wired to the next stage's stdin.
 
+use std::ffi::OsStr;
 use std::io::{self, Read};
-use std::process::{Child, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+#[cfg(windows)]
+use process_wrap::std::JobObject;
+#[cfg(unix)]
+use process_wrap::std::ProcessGroup;
+use process_wrap::std::{ChildWrapper, CommandWrap};
 
 use crate::command::Command;
-use crate::error::Error;
+use crate::defaults::{CommandDefaults, OutputLimitPolicy, Override};
+use crate::error::{Error, OutputStream};
 use crate::output::{Output, Stage};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+pub(crate) enum ManagedChild {
+    Plain(Child),
+    Wrapped(Box<dyn ChildWrapper>),
+}
+
+impl ManagedChild {
+    pub(crate) fn spawn(mut command: ProcessCommand, isolate: bool) -> io::Result<Self> {
+        if isolate {
+            let mut wrapped = CommandWrap::from(command);
+            #[cfg(unix)]
+            wrapped.wrap(ProcessGroup::leader());
+            #[cfg(windows)]
+            wrapped.wrap(JobObject);
+            Ok(Self::Wrapped(wrapped.spawn()?))
+        } else {
+            Ok(Self::Plain(command.spawn()?))
+        }
+    }
+
+    fn stdout_take(&mut self) -> Option<ChildStdout> {
+        match self {
+            Self::Plain(child) => child.stdout.take(),
+            Self::Wrapped(child) => child.stdout().take(),
+        }
+    }
+
+    fn stderr_take(&mut self) -> Option<ChildStderr> {
+        match self {
+            Self::Plain(child) => child.stderr.take(),
+            Self::Wrapped(child) => child.stderr().take(),
+        }
+    }
+
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Plain(child) => child.try_wait(),
+            Self::Wrapped(child) => child.try_wait(),
+        }
+    }
+
+    pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self {
+            Self::Plain(child) => child.wait(),
+            Self::Wrapped(child) => child.wait(),
+        }
+    }
+
+    pub(crate) fn kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(child) => child.kill(),
+            Self::Wrapped(child) => child.kill(),
+        }
+    }
+}
+
+pub(crate) fn wait_single_with_timeout(
+    child: &mut ManagedChild,
+    program: &OsStr,
+    timeout: Option<Duration>,
+) -> Result<ExitStatus, Error> {
+    let Some(duration) = timeout else {
+        return child.wait().map_err(|source| Error::Wait {
+            program: program.to_os_string(),
+            source,
+        });
+    };
+
+    let deadline = Instant::now() + duration;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::TimedOut {
+                        program: program.to_os_string(),
+                        duration,
+                    });
+                }
+                thread::sleep(POLL_INTERVAL);
+            }
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Wait {
+                    program: program.to_os_string(),
+                    source,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExecutionConfig {
+    max_output_bytes: Override<usize>,
+    output_limit_policy: Option<OutputLimitPolicy>,
+    isolate_process_tree: Option<bool>,
+    timeout: Override<Duration>,
+    ignore_defaults: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EffectiveConfig {
+    max_output_bytes: Option<usize>,
+    output_limit_policy: OutputLimitPolicy,
+    isolate_process_tree: bool,
+    timeout: Option<Duration>,
+}
+
+impl ExecutionConfig {
+    fn resolve(self) -> EffectiveConfig {
+        let base = if self.ignore_defaults {
+            CommandDefaults::default()
+        } else {
+            crate::defaults()
+        };
+        EffectiveConfig {
+            max_output_bytes: self.max_output_bytes.resolve(base.get_max_output_bytes()),
+            output_limit_policy: self
+                .output_limit_policy
+                .unwrap_or_else(|| base.get_output_limit_policy()),
+            isolate_process_tree: self
+                .isolate_process_tree
+                .unwrap_or_else(|| base.get_isolate_process_tree()),
+            timeout: self.timeout.resolve(base.get_timeout()),
+        }
+    }
+}
 
 /// Several commands run at once, each stage's stdout handed to the next stage's stdin.
 ///
@@ -17,22 +160,54 @@ use crate::output::{Output, Stage};
 #[derive(Debug)]
 pub struct Pipeline {
     stages: Vec<Command>,
-    max_output_bytes: Option<usize>,
+    config: ExecutionConfig,
 }
 
 impl Pipeline {
     pub(crate) fn new(stages: Vec<Command>) -> Self {
-        let max_output_bytes = stages.iter().filter_map(Command::output_limit).min();
+        let mut max_output_bytes = Override::Inherit;
+        let mut output_limit_policy = None;
+        let mut isolate_process_tree = None;
+        let mut timeout = Override::Inherit;
+
+        for stage in &stages {
+            max_output_bytes = merge_opt_limit(max_output_bytes, stage.output_limit_override());
+            output_limit_policy =
+                merge_policy(output_limit_policy, stage.output_limit_policy_override());
+            isolate_process_tree =
+                merge_isolate(isolate_process_tree, stage.isolate_process_tree_override());
+            timeout = merge_opt_timeout(timeout, stage.timeout_override());
+        }
+
+        let ignore_defaults = !stages.is_empty() && stages.iter().all(Command::ignores_defaults);
+
         Self {
             stages,
-            max_output_bytes,
+            config: ExecutionConfig {
+                max_output_bytes,
+                output_limit_policy,
+                isolate_process_tree,
+                timeout,
+                ignore_defaults,
+            },
         }
     }
 
     /// Appends a stage whose stdin is the previous stage's stdout.
     #[must_use]
     pub fn pipe(mut self, next: Command) -> Self {
-        self.max_output_bytes = merge_limit(self.max_output_bytes, next.output_limit());
+        self.config.max_output_bytes =
+            merge_opt_limit(self.config.max_output_bytes, next.output_limit_override());
+        self.config.output_limit_policy = merge_policy(
+            self.config.output_limit_policy,
+            next.output_limit_policy_override(),
+        );
+        self.config.isolate_process_tree = merge_isolate(
+            self.config.isolate_process_tree,
+            next.isolate_process_tree_override(),
+        );
+        self.config.timeout = merge_opt_timeout(self.config.timeout, next.timeout_override());
+        self.config.ignore_defaults = self.config.ignore_defaults && next.ignores_defaults();
         self.stages.push(next);
         self
     }
@@ -49,11 +224,70 @@ impl Pipeline {
 
     /// Limits the number of captured bytes retained per stream (`stdout` or `stderr`).
     ///
-    /// Excess bytes continue to be drained and discarded so child processes cannot deadlock on full
-    /// pipes.
+    /// Excess bytes continue to be drained and discarded unless
+    /// [`Pipeline::output_limit_policy`] or [`Pipeline::fail_on_output_limit`] enables
+    /// [`OutputLimitPolicy::Abort`].
     #[must_use]
     pub const fn max_output_bytes(mut self, limit: usize) -> Self {
-        self.max_output_bytes = Some(limit);
+        self.config.max_output_bytes = Override::Set(limit);
+        self
+    }
+
+    /// Removes any captured-byte limit for this pipeline, overriding any global default from
+    /// [`crate::set_defaults`].
+    #[must_use]
+    pub const fn no_output_limit(mut self) -> Self {
+        self.config.max_output_bytes = Override::Clear;
+        self
+    }
+
+    /// Controls whether exceeding `max_output_bytes` truncates output or aborts the pipeline.
+    #[must_use]
+    pub const fn output_limit_policy(mut self, policy: OutputLimitPolicy) -> Self {
+        self.config.output_limit_policy = Some(policy);
+        self
+    }
+
+    /// Convenience helper setting [`OutputLimitPolicy::Abort`] when `fail` is `true` and
+    /// [`OutputLimitPolicy::Truncate`] when `fail` is `false`.
+    #[must_use]
+    pub const fn fail_on_output_limit(mut self, fail: bool) -> Self {
+        self.config.output_limit_policy = Some(if fail {
+            OutputLimitPolicy::Abort
+        } else {
+            OutputLimitPolicy::Truncate
+        });
+        self
+    }
+
+    /// Configures whether stages run inside isolated process groups (Unix) or job objects
+    /// (Windows) so cleanup kills the entire descendant tree.
+    #[must_use]
+    pub const fn isolate_process_tree(mut self, isolate: bool) -> Self {
+        self.config.isolate_process_tree = Some(isolate);
+        self
+    }
+
+    /// Limits total execution time for this pipeline, killing every stage's process tree and
+    /// returning [`Error::TimedOut`] if exceeded.
+    #[must_use]
+    pub const fn timeout(mut self, duration: Duration) -> Self {
+        self.config.timeout = Override::Set(duration);
+        self
+    }
+
+    /// Clears any execution timeout for this pipeline, overriding any global default from
+    /// [`crate::set_defaults`].
+    #[must_use]
+    pub const fn no_timeout(mut self) -> Self {
+        self.config.timeout = Override::Clear;
+        self
+    }
+
+    /// Ignores application-wide defaults configured via [`crate::set_defaults`] for this pipeline.
+    #[must_use]
+    pub const fn ignore_defaults(mut self) -> Self {
+        self.config.ignore_defaults = true;
         self
     }
 
@@ -70,10 +304,12 @@ impl Pipeline {
     /// # Errors
     ///
     /// Returns [`Error::Spawn`] when a stage cannot start; stages already started are killed and
-    /// waited for first. Returns [`Error::Wait`] when a status cannot be collected, and
-    /// [`Error::Terminated`] only when the last stage was killed by a signal.
+    /// waited for first. Returns [`Error::Wait`] when a status cannot be collected,
+    /// [`Error::OutputTooLarge`] when [`OutputLimitPolicy::Abort`] triggers, [`Error::TimedOut`]
+    /// when a timeout expires, and [`Error::Terminated`] only when the last stage was killed by a
+    /// signal.
     pub fn output(self) -> Result<Output, Error> {
-        execute(self.stages, Mode::Capture, self.max_output_bytes)
+        execute(self.stages, Mode::Capture, self.config)
     }
 
     /// Runs every stage without overriding the first stage's stdin, the last stage's stdout, or any
@@ -86,10 +322,12 @@ impl Pipeline {
     /// # Errors
     ///
     /// Returns [`Error::Spawn`] when a stage cannot start; stages already started are killed and
-    /// waited for first. Returns [`Error::Wait`] when a status cannot be collected, and
-    /// [`Error::Terminated`] only when the last stage was killed by a signal.
+    /// waited for first. Returns [`Error::Wait`] when a status cannot be collected,
+    /// [`Error::OutputTooLarge`] when [`OutputLimitPolicy::Abort`] triggers, [`Error::TimedOut`]
+    /// when a timeout expires, and [`Error::Terminated`] only when the last stage was killed by a
+    /// signal.
     pub fn exec(self) -> Result<Output, Error> {
-        execute(self.stages, Mode::Exec, self.max_output_bytes)
+        execute(self.stages, Mode::Exec, self.config)
     }
 
     /// Enforces inherited stdout and stderr on the last stage, and defaults the first stage's
@@ -102,18 +340,58 @@ impl Pipeline {
     /// # Errors
     ///
     /// Returns [`Error::Spawn`] when a stage cannot start; stages already started are killed and
-    /// waited for first. Returns [`Error::Wait`] when a status cannot be collected, and
-    /// [`Error::Terminated`] only when the last stage was killed by a signal.
+    /// waited for first. Returns [`Error::Wait`] when a status cannot be collected,
+    /// [`Error::OutputTooLarge`] when [`OutputLimitPolicy::Abort`] triggers, [`Error::TimedOut`]
+    /// when a timeout expires, and [`Error::Terminated`] only when the last stage was killed by a
+    /// signal.
     pub fn run(self) -> Result<Output, Error> {
-        execute(self.stages, Mode::Inherit, self.max_output_bytes)
+        execute(self.stages, Mode::Inherit, self.config)
     }
 }
 
-const fn merge_limit(left: Option<usize>, right: Option<usize>) -> Option<usize> {
+const fn merge_opt_limit(left: Override<usize>, right: Override<usize>) -> Override<usize> {
     match (left, right) {
-        (Some(a), Some(b)) => Some(if a < b { a } else { b }),
-        (Some(a), None) => Some(a),
-        (None, b) => b,
+        (Override::Set(a), Override::Set(b)) => Override::Set(if a < b { a } else { b }),
+        (Override::Set(limit), _) | (_, Override::Set(limit)) => Override::Set(limit),
+        (Override::Clear, _) | (_, Override::Clear) => Override::Clear,
+        (Override::Inherit, Override::Inherit) => Override::Inherit,
+    }
+}
+
+const fn merge_opt_timeout(
+    left: Override<Duration>,
+    right: Override<Duration>,
+) -> Override<Duration> {
+    match (left, right) {
+        (Override::Set(a), Override::Set(b)) => {
+            Override::Set(if a.as_nanos() < b.as_nanos() { a } else { b })
+        }
+        (Override::Set(limit), _) | (_, Override::Set(limit)) => Override::Set(limit),
+        (Override::Clear, _) | (_, Override::Clear) => Override::Clear,
+        (Override::Inherit, Override::Inherit) => Override::Inherit,
+    }
+}
+
+const fn merge_policy(
+    left: Option<OutputLimitPolicy>,
+    right: Option<OutputLimitPolicy>,
+) -> Option<OutputLimitPolicy> {
+    match (left, right) {
+        (Some(OutputLimitPolicy::Abort), _) | (_, Some(OutputLimitPolicy::Abort)) => {
+            Some(OutputLimitPolicy::Abort)
+        }
+        (Some(OutputLimitPolicy::Truncate), _) | (_, Some(OutputLimitPolicy::Truncate)) => {
+            Some(OutputLimitPolicy::Truncate)
+        }
+        (None, None) => None,
+    }
+}
+
+const fn merge_isolate(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
     }
 }
 
@@ -124,27 +402,40 @@ enum Mode {
     Exec,
 }
 
-fn execute(
-    mut stages: Vec<Command>,
-    mode: Mode,
-    max_output_bytes: Option<usize>,
-) -> Result<Output, Error> {
-    let started_at = SystemTime::now();
-    let last_index = stages.len().saturating_sub(1);
+#[derive(Default)]
+struct CapturedStream {
+    bytes: Vec<u8>,
+    truncated: bool,
+    overflowed: bool,
+}
 
-    let mut children: Vec<Child> = Vec::with_capacity(stages.len());
-    let mut stderr_readers: Vec<Option<JoinHandle<Vec<u8>>>> = Vec::with_capacity(stages.len());
-    let mut stdout_reader: Option<JoinHandle<Vec<u8>>> = None;
+struct SpawnedPipeline {
+    children: Vec<ManagedChild>,
+    stderr_readers: Vec<Option<JoinHandle<CapturedStream>>>,
+    stdout_reader: Option<JoinHandle<CapturedStream>>,
+}
+
+fn spawn_stages(
+    stages: &mut [Command],
+    mode: Mode,
+    config: EffectiveConfig,
+    isolate: bool,
+    abort: Option<&Arc<AtomicBool>>,
+) -> Result<SpawnedPipeline, Error> {
+    let last_index = stages.len().saturating_sub(1);
+    let mut children: Vec<ManagedChild> = Vec::with_capacity(stages.len());
+    let mut stderr_readers: Vec<Option<JoinHandle<CapturedStream>>> =
+        Vec::with_capacity(stages.len());
+    let mut stdout_reader: Option<JoinHandle<CapturedStream>> = None;
     let mut stdin_of_next: Option<ChildStdout> = None;
 
     for (index, stage) in stages.iter_mut().enumerate() {
         stage.fire_hooks();
         let is_first = index == 0;
         let is_last = index == last_index;
-        let mut command =
-            configure_stage_command(stage, stdin_of_next.take(), is_first, is_last, mode);
+        let command = configure_stage_command(stage, stdin_of_next.take(), is_first, is_last, mode);
 
-        let mut child = match command.spawn() {
+        let mut child = match ManagedChild::spawn(command, isolate) {
             Ok(child) => child,
             Err(source) => {
                 stop(&mut children, &mut stderr_readers, &mut stdout_reader);
@@ -155,12 +446,17 @@ fn execute(
             }
         };
 
-        let child_stderr = child.stderr.take();
-        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr_take();
+        let child_stdout = child.stdout_take();
         children.push(child);
 
         let stderr_handle = match child_stderr {
-            Some(stderr) => match spawn_reader(stderr, max_output_bytes) {
+            Some(stderr) => match spawn_reader(
+                stderr,
+                config.max_output_bytes,
+                config.output_limit_policy,
+                abort.cloned(),
+            ) {
                 Ok(handle) => Some(handle),
                 Err(source) => {
                     stop(&mut children, &mut stderr_readers, &mut stdout_reader);
@@ -176,7 +472,12 @@ fn execute(
 
         if is_last {
             if let Some(stdout) = child_stdout {
-                match spawn_reader(stdout, max_output_bytes) {
+                match spawn_reader(
+                    stdout,
+                    config.max_output_bytes,
+                    config.output_limit_policy,
+                    abort.cloned(),
+                ) {
                     Ok(handle) => stdout_reader = Some(handle),
                     Err(source) => {
                         stop(&mut children, &mut stderr_readers, &mut stdout_reader);
@@ -192,23 +493,92 @@ fn execute(
         }
     }
 
-    let (codes, wait_error) = wait(&mut children, &stages);
-    let mut stage_stderr: Vec<Vec<u8>> = stderr_readers
+    Ok(SpawnedPipeline {
+        children,
+        stderr_readers,
+        stdout_reader,
+    })
+}
+
+fn execute(
+    mut stages: Vec<Command>,
+    mode: Mode,
+    raw_config: ExecutionConfig,
+) -> Result<Output, Error> {
+    let config = raw_config.resolve();
+    let started_at = SystemTime::now();
+    let last_index = stages.len().saturating_sub(1);
+    let abort_on_limit =
+        config.max_output_bytes.is_some() && config.output_limit_policy == OutputLimitPolicy::Abort;
+    let isolate = config.isolate_process_tree || config.timeout.is_some() || abort_on_limit;
+    let abort = abort_on_limit.then(|| Arc::new(AtomicBool::new(false)));
+
+    let mut spawned = spawn_stages(&mut stages, mode, config, isolate, abort.as_ref())?;
+
+    let wait_outcome = wait_all(
+        &mut spawned.children,
+        &stages,
+        abort.as_deref(),
+        config.timeout,
+    );
+    let mut stage_stderr: Vec<CapturedStream> = spawned
+        .stderr_readers
         .into_iter()
         .map(|reader| reader.map_or_default(finish))
         .collect();
-    let mut last_stdout = stdout_reader.map_or_default(finish);
+    let mut last_stdout = spawned.stdout_reader.map_or_default(finish);
 
-    if let Some(error) = wait_error {
-        return Err(error);
+    let statuses = match wait_outcome {
+        WaitOutcome::Finished(statuses) => statuses,
+        WaitOutcome::Aborted => {
+            return Err(output_too_large_error(
+                &stages,
+                &stage_stderr,
+                &last_stdout,
+                config.max_output_bytes.unwrap_or(0),
+            ));
+        }
+        WaitOutcome::TimedOut {
+            stage_index,
+            duration,
+        } => {
+            return Err(Error::TimedOut {
+                program: stages[stage_index].get_program().to_os_string(),
+                duration,
+            });
+        }
+        WaitOutcome::Failed(error) => return Err(error),
+    };
+
+    if abort_on_limit
+        && (last_stdout.overflowed || stage_stderr.iter().any(|stream| stream.overflowed))
+    {
+        return Err(output_too_large_error(
+            &stages,
+            &stage_stderr,
+            &last_stdout,
+            config.max_output_bytes.unwrap_or(0),
+        ));
     }
 
-    let stage_outputs = build_stage_outputs(&stages, &codes, &mut stage_stderr, &mut last_stdout);
+    if let Some(last_status) = statuses.get(last_index)
+        && last_status.code().is_none()
+    {
+        return Err(Error::Terminated {
+            program: stages[last_index].get_program().to_os_string(),
+        });
+    }
 
+    let stage_outputs =
+        build_stage_outputs(&stages, &statuses, &mut stage_stderr, &mut last_stdout);
     let last = &stage_outputs[last_index];
+
     Ok(Output {
         stdout: last.stdout.clone(),
         stderr: last.stderr.clone(),
+        stdout_truncated: last.stdout_truncated,
+        stderr_truncated: last.stderr_truncated,
+        status: last.status,
         code: last.code,
         program: last.program.clone(),
         args: last.args.clone(),
@@ -218,25 +588,68 @@ fn execute(
     })
 }
 
+fn output_too_large_error(
+    stages: &[Command],
+    stage_stderr: &[CapturedStream],
+    last_stdout: &CapturedStream,
+    limit: usize,
+) -> Error {
+    let last_index = stages.len().saturating_sub(1);
+    if last_stdout.overflowed {
+        return Error::OutputTooLarge {
+            program: stages[last_index].get_program().to_os_string(),
+            stream: OutputStream::Stdout,
+            limit,
+        };
+    }
+    if let Some((index, _)) = stage_stderr
+        .iter()
+        .enumerate()
+        .find(|(_, stream)| stream.overflowed)
+    {
+        return Error::OutputTooLarge {
+            program: stages[index].get_program().to_os_string(),
+            stream: OutputStream::Stderr,
+            limit,
+        };
+    }
+    Error::OutputTooLarge {
+        program: stages[last_index].get_program().to_os_string(),
+        stream: OutputStream::Stdout,
+        limit,
+    }
+}
+
 fn build_stage_outputs(
     stages: &[Command],
-    codes: &[i32],
-    stage_stderr: &mut [Vec<u8>],
-    last_stdout: &mut Vec<u8>,
+    statuses: &[ExitStatus],
+    stage_stderr: &mut [CapturedStream],
+    last_stdout: &mut CapturedStream,
 ) -> Vec<Stage> {
     let last_index = stages.len().saturating_sub(1);
     let mut stage_outputs = Vec::with_capacity(stages.len());
-    for (index, stage) in stages.iter().enumerate() {
+    for (index, (stage, &status)) in stages.iter().zip(statuses).enumerate() {
+        let (stdout, stdout_truncated) = if index == last_index {
+            (
+                std::mem::take(&mut last_stdout.bytes),
+                last_stdout.truncated,
+            )
+        } else {
+            (Vec::new(), false)
+        };
+        let (stderr, stderr_truncated) = stage_stderr.get_mut(index).map_or_else(
+            || (Vec::new(), false),
+            |stream| (std::mem::take(&mut stream.bytes), stream.truncated),
+        );
         stage_outputs.push(Stage {
             program: stage.get_program().to_os_string(),
             args: stage.arguments_slice().to_vec(),
-            code: codes.get(index).copied().unwrap_or_default(),
-            stdout: if index == last_index {
-                std::mem::take(last_stdout)
-            } else {
-                Vec::new()
-            },
-            stderr: stage_stderr.get_mut(index).map_or_default(std::mem::take),
+            status,
+            code: exit_code(status),
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
         });
     }
     stage_outputs
@@ -320,35 +733,122 @@ fn configure_stage_command(
     command
 }
 
-fn wait(children: &mut [Child], stages: &[Command]) -> (Vec<i32>, Option<Error>) {
-    let last_index = stages.len().saturating_sub(1);
-    let mut codes = Vec::with_capacity(children.len());
-    let mut error = None;
+enum WaitOutcome {
+    Finished(Vec<ExitStatus>),
+    Aborted,
+    TimedOut {
+        stage_index: usize,
+        duration: Duration,
+    },
+    Failed(Error),
+}
 
-    for (index, (child, stage)) in children.iter_mut().zip(stages).enumerate() {
+fn wait_all(
+    children: &mut [ManagedChild],
+    stages: &[Command],
+    abort: Option<&AtomicBool>,
+    timeout: Option<Duration>,
+) -> WaitOutcome {
+    if abort.is_none() && timeout.is_none() {
+        return wait_plain(children, stages);
+    }
+    wait_monitored(children, stages, abort, timeout)
+}
+
+fn wait_plain(children: &mut [ManagedChild], stages: &[Command]) -> WaitOutcome {
+    let mut statuses = Vec::with_capacity(children.len());
+    let mut first_error = None;
+
+    for (child, stage) in children.iter_mut().zip(stages) {
         match child.wait() {
-            Ok(status) => {
-                let terminated = status.code().is_none();
-                codes.push(exit_code(status));
-                if index == last_index && terminated && error.is_none() {
-                    error = Some(Error::Terminated {
-                        program: stage.get_program().to_os_string(),
-                    });
-                }
+            Ok(status) => statuses.push(status),
+            Err(source) if first_error.is_none() => {
+                first_error = Some(Error::Wait {
+                    program: stage.get_program().to_os_string(),
+                    source,
+                });
             }
-            Err(source) => {
-                codes.push(0);
-                if error.is_none() {
-                    error = Some(Error::Wait {
+            Err(_) => {}
+        }
+    }
+
+    match first_error {
+        Some(error) => WaitOutcome::Failed(error),
+        None => WaitOutcome::Finished(statuses),
+    }
+}
+
+fn wait_monitored(
+    children: &mut [ManagedChild],
+    stages: &[Command],
+    abort: Option<&AtomicBool>,
+    timeout: Option<Duration>,
+) -> WaitOutcome {
+    let deadline = timeout.map(|duration| Instant::now() + duration);
+    let mut statuses: Vec<Option<ExitStatus>> = vec![None; children.len()];
+
+    loop {
+        if abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            kill_unfinished(children, &mut statuses);
+            return WaitOutcome::Aborted;
+        }
+
+        if let Some((duration, limit_at)) = timeout.zip(deadline)
+            && Instant::now() >= limit_at
+        {
+            let stage_index = statuses
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or_else(|| stages.len().saturating_sub(1));
+            kill_unfinished(children, &mut statuses);
+            return WaitOutcome::TimedOut {
+                stage_index,
+                duration,
+            };
+        }
+
+        let mut any_running = false;
+        for (index, (child, stage)) in children.iter_mut().zip(stages).enumerate() {
+            if statuses[index].is_some() {
+                continue;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => statuses[index] = Some(status),
+                Ok(None) => any_running = true,
+                Err(source) => {
+                    kill_unfinished(children, &mut statuses);
+                    return WaitOutcome::Failed(Error::Wait {
                         program: stage.get_program().to_os_string(),
                         source,
                     });
                 }
             }
         }
-    }
 
-    (codes, error)
+        if abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            kill_unfinished(children, &mut statuses);
+            return WaitOutcome::Aborted;
+        }
+
+        if !any_running {
+            return WaitOutcome::Finished(statuses.into_iter().flatten().collect());
+        }
+
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn kill_unfinished(children: &mut [ManagedChild], statuses: &mut [Option<ExitStatus>]) {
+    for (child, status) in children.iter_mut().zip(statuses.iter()) {
+        if status.is_none() {
+            let _ = child.kill();
+        }
+    }
+    for (child, status) in children.iter_mut().zip(statuses.iter_mut()) {
+        if status.is_none() {
+            *status = child.wait().ok();
+        }
+    }
 }
 
 /// `128` plus the signal number for a signalled process, matching a shell.
@@ -369,9 +869,9 @@ fn exit_code(status: ExitStatus) -> i32 {
 }
 
 fn stop(
-    children: &mut [Child],
-    stderr_readers: &mut Vec<Option<JoinHandle<Vec<u8>>>>,
-    stdout_reader: &mut Option<JoinHandle<Vec<u8>>>,
+    children: &mut [ManagedChild],
+    stderr_readers: &mut Vec<Option<JoinHandle<CapturedStream>>>,
+    stdout_reader: &mut Option<JoinHandle<CapturedStream>>,
 ) {
     for child in children.iter_mut() {
         let _ = child.kill();
@@ -390,32 +890,55 @@ fn stop(
 fn spawn_reader<R: Read + Send + 'static>(
     mut reader: R,
     limit: Option<usize>,
-) -> io::Result<JoinHandle<Vec<u8>>> {
+    policy: OutputLimitPolicy,
+    abort: Option<Arc<AtomicBool>>,
+) -> io::Result<JoinHandle<CapturedStream>> {
     thread::Builder::new().spawn(move || {
         let mut buffer = Vec::new();
-        match limit {
-            None => {
-                let _ = reader.read_to_end(&mut buffer);
-            }
-            Some(max) => {
-                let mut chunk = [0_u8; 8192];
-                loop {
-                    match reader.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
+        let mut truncated = false;
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => match limit {
+                    None => buffer.extend_from_slice(&chunk[..count]),
+                    Some(max) => match policy {
+                        OutputLimitPolicy::Truncate => {
                             if buffer.len() < max {
-                                let keep = n.min(max - buffer.len());
+                                let keep = count.min(max - buffer.len());
                                 buffer.extend_from_slice(&chunk[..keep]);
+                                if count > keep {
+                                    truncated = true;
+                                }
+                            } else {
+                                truncated = true;
                             }
                         }
-                    }
-                }
+                        OutputLimitPolicy::Abort => {
+                            if buffer.len().saturating_add(count) > max {
+                                if let Some(flag) = &abort {
+                                    flag.store(true, Ordering::Release);
+                                }
+                                return CapturedStream {
+                                    bytes: buffer,
+                                    truncated: true,
+                                    overflowed: true,
+                                };
+                            }
+                            buffer.extend_from_slice(&chunk[..count]);
+                        }
+                    },
+                },
             }
         }
-        buffer
+        CapturedStream {
+            bytes: buffer,
+            truncated,
+            overflowed: false,
+        }
     })
 }
 
-fn finish(reader: JoinHandle<Vec<u8>>) -> Vec<u8> {
+fn finish(reader: JoinHandle<CapturedStream>) -> CapturedStream {
     reader.join().unwrap_or_default()
 }

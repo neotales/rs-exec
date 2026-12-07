@@ -7,15 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use crate::defaults::{CommandDefaults, OutputLimitPolicy, Override};
 use crate::error::Error;
 use crate::log::{
     CommandView, Hook, LoggerHandle, LoggerList, add_instance_logger, global_hooks,
     has_global_loggers,
 };
 use crate::output::{Output, Stage};
-use crate::pipeline::Pipeline;
+use crate::pipeline::{ManagedChild, Pipeline, wait_single_with_timeout};
 
 /// An iterator over the arguments of a [`Command`], returned by [`Command::get_args`].
 #[derive(Clone, Debug)]
@@ -98,10 +99,16 @@ pub struct Command {
     stdin: Option<Stdio>,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
-    max_output_bytes: Option<usize>,
+    max_output_bytes: Override<usize>,
+    output_limit_policy: Option<OutputLimitPolicy>,
+    isolate_process_tree: Option<bool>,
+    timeout: Override<Duration>,
+    ignore_defaults: bool,
     loggers: Option<LoggerList>,
     logging_disabled: bool,
     temporary_file: Option<PathBuf>,
+    #[cfg(windows)]
+    raw_arg_indices: Vec<usize>,
 }
 
 impl std::fmt::Debug for Command {
@@ -113,6 +120,10 @@ impl std::fmt::Debug for Command {
             .field("env_cleared", &self.env_cleared)
             .field("working_directory", &self.working_directory)
             .field("max_output_bytes", &self.max_output_bytes)
+            .field("output_limit_policy", &self.output_limit_policy)
+            .field("isolate_process_tree", &self.isolate_process_tree)
+            .field("timeout", &self.timeout)
+            .field("ignore_defaults", &self.ignore_defaults)
             .field("logging_disabled", &self.logging_disabled)
             .field("temporary_file", &self.temporary_file)
             .finish_non_exhaustive()
@@ -133,10 +144,16 @@ impl Command {
             stdin: None,
             stdout: None,
             stderr: None,
-            max_output_bytes: None,
+            max_output_bytes: Override::Inherit,
+            output_limit_policy: None,
+            isolate_process_tree: None,
+            timeout: Override::Inherit,
+            ignore_defaults: false,
             loggers: None,
             logging_disabled: false,
             temporary_file: None,
+            #[cfg(windows)]
+            raw_arg_indices: Vec::new(),
         }
     }
 
@@ -170,6 +187,18 @@ impl Command {
     {
         self.arguments
             .extend(args.into_iter().map(|arg| arg.as_ref().to_os_string()));
+        self
+    }
+
+    /// Appends a raw Windows argument verbatim without quoting or escaping, matching
+    /// [`std::os::windows::process::CommandExt::raw_arg`].
+    #[cfg(windows)]
+    #[must_use]
+    pub fn raw_arg(mut self, text_to_append_as_is: impl AsRef<OsStr>) -> Self {
+        let index = self.arguments.len();
+        self.arguments
+            .push(text_to_append_as_is.as_ref().to_os_string());
+        self.raw_arg_indices.push(index);
         self
     }
 
@@ -263,11 +292,70 @@ impl Command {
 
     /// Limits the number of captured bytes retained per stream (`stdout` or `stderr`).
     ///
-    /// Excess bytes continue to be drained and discarded so child processes cannot deadlock on full
-    /// pipes.
+    /// By default excess bytes continue to be drained and discarded so child processes cannot
+    /// deadlock on full pipes; see [`Command::output_limit_policy`] and
+    /// [`Command::fail_on_output_limit`] to abort on overflow instead.
     #[must_use]
     pub const fn max_output_bytes(mut self, limit: usize) -> Self {
-        self.max_output_bytes = Some(limit);
+        self.max_output_bytes = Override::Set(limit);
+        self
+    }
+
+    /// Removes any captured-byte limit for this command, overriding any global default from
+    /// [`crate::set_defaults`].
+    #[must_use]
+    pub const fn no_output_limit(mut self) -> Self {
+        self.max_output_bytes = Override::Clear;
+        self
+    }
+
+    /// Controls whether exceeding `max_output_bytes` truncates output or aborts the process.
+    #[must_use]
+    pub const fn output_limit_policy(mut self, policy: OutputLimitPolicy) -> Self {
+        self.output_limit_policy = Some(policy);
+        self
+    }
+
+    /// Convenience helper setting [`OutputLimitPolicy::Abort`] when `fail` is `true` and
+    /// [`OutputLimitPolicy::Truncate`] when `fail` is `false`.
+    #[must_use]
+    pub const fn fail_on_output_limit(mut self, fail: bool) -> Self {
+        self.output_limit_policy = Some(if fail {
+            OutputLimitPolicy::Abort
+        } else {
+            OutputLimitPolicy::Truncate
+        });
+        self
+    }
+
+    /// Configures whether this command runs inside an isolated process group (Unix) or job object
+    /// (Windows) so cleanup kills the entire descendant tree.
+    #[must_use]
+    pub const fn isolate_process_tree(mut self, isolate: bool) -> Self {
+        self.isolate_process_tree = Some(isolate);
+        self
+    }
+
+    /// Limits total execution time for this command, killing the process tree and returning
+    /// [`Error::TimedOut`] if exceeded.
+    #[must_use]
+    pub const fn timeout(mut self, duration: Duration) -> Self {
+        self.timeout = Override::Set(duration);
+        self
+    }
+
+    /// Clears any execution timeout for this command, overriding any global default from
+    /// [`crate::set_defaults`].
+    #[must_use]
+    pub const fn no_timeout(mut self) -> Self {
+        self.timeout = Override::Clear;
+        self
+    }
+
+    /// Ignores application-wide defaults configured via [`crate::set_defaults`] for this command.
+    #[must_use]
+    pub const fn ignore_defaults(mut self) -> Self {
+        self.ignore_defaults = true;
         self
     }
 
@@ -424,7 +512,9 @@ impl Command {
     /// # Errors
     ///
     /// Returns [`Error::Spawn`] when the program cannot start, [`Error::Wait`] when its status
-    /// cannot be collected, and [`Error::Terminated`] when a signal killed it.
+    /// cannot be collected, [`Error::OutputTooLarge`] when [`OutputLimitPolicy::Abort`] triggers,
+    /// [`Error::TimedOut`] when a timeout expires, and [`Error::Terminated`] when a signal killed
+    /// it.
     pub fn output(self) -> Result<Output, Error> {
         Pipeline::new(vec![self]).output()
     }
@@ -438,7 +528,9 @@ impl Command {
     /// # Errors
     ///
     /// Returns [`Error::Spawn`] when the program cannot start, [`Error::Wait`] when its status
-    /// cannot be collected, and [`Error::Terminated`] when a signal killed it.
+    /// cannot be collected, [`Error::OutputTooLarge`] when [`OutputLimitPolicy::Abort`] triggers,
+    /// [`Error::TimedOut`] when a timeout expires, and [`Error::Terminated`] when a signal killed
+    /// it.
     pub fn exec(self) -> Result<Output, Error> {
         Pipeline::new(vec![self]).exec()
     }
@@ -453,7 +545,9 @@ impl Command {
     /// # Errors
     ///
     /// Returns [`Error::Spawn`] when the program cannot start, [`Error::Wait`] when its status
-    /// cannot be collected, and [`Error::Terminated`] when a signal killed it.
+    /// cannot be collected, [`Error::OutputTooLarge`] when [`OutputLimitPolicy::Abort`] triggers,
+    /// [`Error::TimedOut`] when a timeout expires, and [`Error::Terminated`] when a signal killed
+    /// it.
     pub fn run(self) -> Result<Output, Error> {
         Pipeline::new(vec![self]).run()
     }
@@ -463,10 +557,21 @@ impl Command {
     /// # Errors
     ///
     /// Returns [`Error::Spawn`] when the program cannot start, [`Error::Wait`] when its status
-    /// cannot be collected, and [`Error::Terminated`] when a signal killed it.
+    /// cannot be collected, [`Error::TimedOut`] when the configured timeout expires, and
+    /// [`Error::Terminated`] when a signal killed it.
     pub fn quiet(self) -> Result<Output, Error> {
         let started_at = SystemTime::now();
         self.fire_hooks();
+
+        let base = if self.ignore_defaults {
+            CommandDefaults::default()
+        } else {
+            crate::defaults()
+        };
+        let isolate = self
+            .isolate_process_tree
+            .unwrap_or_else(|| base.get_isolate_process_tree());
+        let timeout = self.timeout.resolve(base.get_timeout());
 
         let mut command = self.process_command();
         command
@@ -474,14 +579,14 @@ impl Command {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let mut child = command.spawn().map_err(|source| Error::Spawn {
-            program: self.program.clone(),
-            source,
-        })?;
-        let status = child.wait().map_err(|source| Error::Wait {
-            program: self.program.clone(),
-            source,
-        })?;
+        let mut child =
+            ManagedChild::spawn(command, isolate || timeout.is_some()).map_err(|source| {
+                Error::Spawn {
+                    program: self.program.clone(),
+                    source,
+                }
+            })?;
+        let status = wait_single_with_timeout(&mut child, &self.program, timeout)?;
         let code = status.code().ok_or_else(|| Error::Terminated {
             program: self.program.clone(),
         })?;
@@ -489,14 +594,20 @@ impl Command {
         let stage = Stage {
             program: self.program.clone(),
             args: self.arguments.clone(),
+            status,
             code,
             stdout: Vec::new(),
             stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
         };
 
         Ok(Output {
             stdout: Vec::new(),
             stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            status,
             code,
             program: self.program,
             args: self.arguments,
@@ -534,8 +645,24 @@ impl Command {
         }
     }
 
-    pub(crate) const fn output_limit(&self) -> Option<usize> {
+    pub(crate) const fn output_limit_override(&self) -> Override<usize> {
         self.max_output_bytes
+    }
+
+    pub(crate) const fn output_limit_policy_override(&self) -> Option<OutputLimitPolicy> {
+        self.output_limit_policy
+    }
+
+    pub(crate) const fn isolate_process_tree_override(&self) -> Option<bool> {
+        self.isolate_process_tree
+    }
+
+    pub(crate) const fn timeout_override(&self) -> Override<Duration> {
+        self.timeout
+    }
+
+    pub(crate) const fn ignores_defaults(&self) -> bool {
+        self.ignore_defaults
     }
 
     pub(crate) fn take_stdin(&mut self) -> Option<Stdio> {
@@ -556,7 +683,26 @@ impl Command {
 
     pub(crate) fn process_command(&self) -> ProcessCommand {
         let mut command = ProcessCommand::new(&self.program);
-        command.args(&self.arguments);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+
+            if self.raw_arg_indices.is_empty() {
+                command.args(&self.arguments);
+            } else {
+                for (index, arg) in self.arguments.iter().enumerate() {
+                    if self.raw_arg_indices.binary_search(&index).is_ok() {
+                        command.raw_arg(arg);
+                    } else {
+                        command.arg(arg);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            command.args(&self.arguments);
+        }
         if self.env_cleared {
             command.env_clear();
         }

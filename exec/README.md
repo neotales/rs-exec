@@ -19,15 +19,25 @@ cargo add neotales-exec
 
 **Build a command, run it, read the result.** `output()` captures stdout and stderr and leaves
 stdin empty unless configured with `.stdin(...)`. A non-zero exit is data, not an error.
-`is_ok` and `to_error` decide what it means.
+Both `status` (`std::process::ExitStatus`) and shell-style `code` (`i32`) are recorded, and
+`is_ok` / `to_error` decide what it means.
 
 ```rust,no_run
 use neotales_exec::Command;
 
 let out = Command::new("echo").arg("hello").output().unwrap();
 assert!(out.is_ok());
+assert!(out.status.success());
+assert_eq!(out.code, 0);
 assert_eq!(out.text().trim(), "hello");
 ```
+
+**Bound output, enforce timeouts, and isolate process trees.** Use `max_output_bytes(...)`
+with the default truncating policy (`stdout_truncated` / `stderr_truncated`), switch to
+`fail_on_output_limit(true)` / `OutputLimitPolicy::Abort` to abort on overflow, set `timeout(...)`,
+or opt into `isolate_process_tree(true)` so cleanup terminates descendant processes as well.
+Application-wide defaults can be configured with `set_defaults` / `CommandDefaults` and overridden
+per command.
 
 **Parse command text without a shell.** `parse` splits quoting through `neotales_args`. It never
 expands `$HOME`, never runs `$(...)`, and needs no `sh -c`.

@@ -10,8 +10,11 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use std::time::{Duration, Instant};
+
 use neotales_exec::{
-    Command, CommandView, Output, WhichOptions, add_logger, which, which_all, which_first,
+    Command, CommandView, Error, Output, OutputLimitPolicy, OutputStream, WhichOptions, add_logger,
+    which, which_all, which_first,
 };
 
 fn text(output: &Output) -> String {
@@ -576,6 +579,190 @@ fn max_output_bytes_caps_capture_without_deadlocking() {
     assert!(output.is_ok());
     assert_eq!(output.stdout.len(), 64);
     assert!(output.stdout.iter().all(u8::is_ascii));
+}
+
+#[test]
+fn output_exposes_both_code_and_status() {
+    if which("sh").is_none() {
+        return;
+    }
+
+    let ok = Command::new("sh")
+        .args(["-c", "exit 0"])
+        .output()
+        .expect("sh ok");
+    assert_eq!(ok.code, 0);
+    assert_eq!(ok.status.code(), Some(0));
+    assert!(ok.status.success());
+    assert_eq!(ok.stages[0].status.code(), Some(0));
+    assert!(!ok.stdout_truncated);
+    assert!(!ok.stderr_truncated);
+
+    let failed = Command::new("sh")
+        .args(["-c", "exit 7"])
+        .output()
+        .expect("sh fail");
+    assert_eq!(failed.code, 7);
+    assert_eq!(failed.status.code(), Some(7));
+    assert!(!failed.status.success());
+    assert_eq!(failed.stages[0].status.code(), Some(7));
+    assert!(!failed.is_ok());
+}
+
+#[test]
+fn max_output_bytes_truncate_sets_truncated_flag_and_exact_boundary_does_not() {
+    if which("sh").is_none() {
+        return;
+    }
+
+    let exact = Command::new("sh")
+        .args(["-c", "printf '0123456789abcdef'"])
+        .max_output_bytes(16)
+        .output()
+        .expect("exact boundary");
+    assert!(exact.is_ok());
+    assert_eq!(exact.stdout.len(), 16);
+    assert!(!exact.stdout_truncated);
+    assert!(!exact.stderr_truncated);
+    assert!(!exact.stages[0].stdout_truncated);
+
+    let over = Command::new("sh")
+        .args(["-c", "printf '0123456789abcdefX'"])
+        .max_output_bytes(16)
+        .output()
+        .expect("over boundary");
+    assert!(over.is_ok());
+    assert_eq!(over.stdout, b"0123456789abcdef");
+    assert!(over.stdout_truncated);
+    assert!(!over.stderr_truncated);
+    assert!(over.stages[0].stdout_truncated);
+}
+
+#[test]
+fn fail_on_output_limit_aborts_with_output_too_large_for_stdout_and_stderr() {
+    if which("sh").is_none() {
+        return;
+    }
+
+    let err_out = Command::new("sh")
+        .args(["-c", "printf '0123456789abcdefX'"])
+        .max_output_bytes(16)
+        .fail_on_output_limit(true)
+        .output()
+        .expect_err("stdout overflow");
+    assert!(matches!(
+        err_out,
+        Error::OutputTooLarge {
+            stream: OutputStream::Stdout,
+            limit: 16,
+            ..
+        }
+    ));
+
+    let err_err = Command::new("sh")
+        .args(["-c", "printf '0123456789abcdefX' >&2"])
+        .max_output_bytes(16)
+        .output_limit_policy(OutputLimitPolicy::Abort)
+        .output()
+        .expect_err("stderr overflow");
+    assert!(matches!(
+        err_err,
+        Error::OutputTooLarge {
+            stream: OutputStream::Stderr,
+            limit: 16,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fail_on_output_limit_kills_descendant_holding_pipes() {
+    if which("sh").is_none() || which("sleep").is_none() {
+        return;
+    }
+
+    let start = Instant::now();
+    let err = Command::new("sh")
+        .args(["-c", "sleep 30 & printf '0123456789abcdefX'"])
+        .max_output_bytes(16)
+        .fail_on_output_limit(true)
+        .output()
+        .expect_err("descendant pipe overflow");
+    let elapsed = start.elapsed();
+
+    assert!(matches!(
+        err,
+        Error::OutputTooLarge {
+            stream: OutputStream::Stdout,
+            limit: 16,
+            ..
+        }
+    ));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "overflow waited for descendant holding pipes: {elapsed:?}"
+    );
+}
+
+#[test]
+fn timeout_kills_process_tree_and_returns_timed_out() {
+    if which("sh").is_none() || which("sleep").is_none() {
+        return;
+    }
+
+    let start = Instant::now();
+    let err = Command::new("sh")
+        .args(["-c", "sleep 30 & wait"])
+        .timeout(Duration::from_millis(150))
+        .output()
+        .expect_err("timed out");
+    let elapsed = start.elapsed();
+
+    assert!(matches!(err, Error::TimedOut { .. }));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "timeout waited for child tree: {elapsed:?}"
+    );
+}
+
+#[test]
+fn quiet_honors_timeout() {
+    if which("sh").is_none() || which("sleep").is_none() {
+        return;
+    }
+
+    let start = Instant::now();
+    let err = Command::new("sh")
+        .args(["-c", "sleep 30 & wait"])
+        .timeout(Duration::from_millis(150))
+        .quiet()
+        .expect_err("quiet timed out");
+    let elapsed = start.elapsed();
+
+    assert!(matches!(err, Error::TimedOut { .. }));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "quiet timeout waited for child tree: {elapsed:?}"
+    );
+}
+
+#[test]
+fn logger_hooks_fire_on_isolated_commands() {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_ref = Arc::clone(&seen);
+
+    let mut cmd = Command::new("echo")
+        .arg("isolated-log-check")
+        .isolate_process_tree(true);
+    let _handle = cmd.add_logger(move |view: &CommandView| {
+        if view.program == "echo" && view.args == ["isolated-log-check"] {
+            seen_ref.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let output = cmd.output().expect("isolated echo");
+    assert!(output.is_ok());
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
 }
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());

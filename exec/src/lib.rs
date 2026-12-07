@@ -16,6 +16,7 @@
 #![doc = include_str!("../README.md")]
 
 mod command;
+mod defaults;
 mod error;
 mod executables;
 mod finder;
@@ -24,7 +25,8 @@ mod output;
 mod pipeline;
 
 pub use command::{Command, CommandArgs, CommandEnvs};
-pub use error::Error;
+pub use defaults::{CommandDefaults, OutputLimitPolicy, defaults, reset_defaults, set_defaults};
+pub use error::{Error, OutputStream};
 pub use executables::{Executable, find, register};
 pub use finder::{WhichOptions, which, which_all, which_first};
 pub use log::{CommandView, LoggerHandle, add_logger};

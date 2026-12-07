@@ -3,6 +3,25 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
+use std::time::Duration;
+
+/// Which standard stream exceeded a configured output limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputStream {
+    /// Standard output (`stdout`).
+    Stdout,
+    /// Standard error (`stderr`).
+    Stderr,
+}
+
+impl fmt::Display for OutputStream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stdout => formatter.write_str("stdout"),
+            Self::Stderr => formatter.write_str("stderr"),
+        }
+    }
+}
 
 /// A command or a lookup that could not start, could not finish, or exited non-zero.
 #[derive(Debug)]
@@ -46,6 +65,23 @@ pub enum Error {
         /// The name that was looked up.
         name: String,
     },
+    /// A captured stream exceeded the configured byte limit under
+    /// [`crate::OutputLimitPolicy::Abort`].
+    OutputTooLarge {
+        /// The program whose output exceeded the limit.
+        program: std::ffi::OsString,
+        /// The stream (`stdout` or `stderr`) that exceeded the limit.
+        stream: OutputStream,
+        /// The per-stream byte limit.
+        limit: usize,
+    },
+    /// The command or pipeline exceeded its configured timeout and was terminated.
+    TimedOut {
+        /// The program that timed out.
+        program: std::ffi::OsString,
+        /// The timeout duration that elapsed.
+        duration: Duration,
+    },
 }
 
 impl fmt::Display for Error {
@@ -82,6 +118,22 @@ impl fmt::Display for Error {
                 }
             }
             Self::NotFound { name } => write!(formatter, "executable not found: {name}"),
+            Self::OutputTooLarge {
+                program,
+                stream,
+                limit,
+            } => write!(
+                formatter,
+                "{} {stream} exceeded the {limit}-byte limit",
+                display(program)
+            ),
+            Self::TimedOut { program, duration } => {
+                write!(
+                    formatter,
+                    "{} timed out after {duration:?}",
+                    display(program)
+                )
+            }
         }
     }
 }

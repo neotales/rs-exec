@@ -1,6 +1,7 @@
 //! Captured output from one process or a whole pipeline.
 
 use std::ffi::OsString;
+use std::process::ExitStatus;
 use std::time::SystemTime;
 
 use crate::error::Error;
@@ -12,6 +13,8 @@ pub struct Stage {
     pub program: OsString,
     /// The arguments, in order.
     pub args: Vec<OsString>,
+    /// The exit status reported by the operating system.
+    pub status: ExitStatus,
     /// The exit code of this stage.
     ///
     /// A stage killed by a signal reports `128` plus the signal number, the way a shell does. Only
@@ -23,6 +26,10 @@ pub struct Stage {
     pub stdout: Vec<u8>,
     /// The bytes this stage wrote to stderr that were captured.
     pub stderr: Vec<u8>,
+    /// Whether `stdout` exceeded the configured output limit and was truncated.
+    pub stdout_truncated: bool,
+    /// Whether `stderr` exceeded the configured output limit and was truncated.
+    pub stderr_truncated: bool,
 }
 
 /// What a command or pipeline produced.
@@ -36,6 +43,12 @@ pub struct Output {
     pub stdout: Vec<u8>,
     /// Bytes the last stage wrote to stderr, empty when stderr was inherited or discarded.
     pub stderr: Vec<u8>,
+    /// Whether the last stage's `stdout` exceeded the configured output limit and was truncated.
+    pub stdout_truncated: bool,
+    /// Whether the last stage's `stderr` exceeded the configured output limit and was truncated.
+    pub stderr_truncated: bool,
+    /// The exit status reported by the operating system for the last stage.
+    pub status: ExitStatus,
     /// The exit code of the last stage.
     pub code: i32,
     /// The program of the last stage, as the caller set it.
@@ -63,10 +76,10 @@ impl Output {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
 
-    /// Whether the last stage exited with code 0.
+    /// Whether the last stage exited successfully (`status.success()` / exit code `0`).
     #[must_use]
     pub fn is_ok(&self) -> bool {
-        self.code == 0
+        self.status.success()
     }
 
     /// Turns a non-zero exit into an error naming the program and carrying its stderr.
