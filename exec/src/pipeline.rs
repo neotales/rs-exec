@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -409,10 +409,19 @@ struct CapturedStream {
     overflowed: bool,
 }
 
+struct ReaderCountGuard(Arc<AtomicUsize>);
+
+impl Drop for ReaderCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 struct SpawnedPipeline {
     children: Vec<ManagedChild>,
     stderr_readers: Vec<Option<JoinHandle<CapturedStream>>>,
     stdout_reader: Option<JoinHandle<CapturedStream>>,
+    active_readers: Arc<AtomicUsize>,
 }
 
 fn spawn_stages(
@@ -423,6 +432,7 @@ fn spawn_stages(
     abort: Option<&Arc<AtomicBool>>,
 ) -> Result<SpawnedPipeline, Error> {
     let last_index = stages.len().saturating_sub(1);
+    let active_readers = Arc::new(AtomicUsize::new(0));
     let mut children: Vec<ManagedChild> = Vec::with_capacity(stages.len());
     let mut stderr_readers: Vec<Option<JoinHandle<CapturedStream>>> =
         Vec::with_capacity(stages.len());
@@ -456,6 +466,7 @@ fn spawn_stages(
                 config.max_output_bytes,
                 config.output_limit_policy,
                 abort.cloned(),
+                &active_readers,
             ) {
                 Ok(handle) => Some(handle),
                 Err(source) => {
@@ -477,6 +488,7 @@ fn spawn_stages(
                     config.max_output_bytes,
                     config.output_limit_policy,
                     abort.cloned(),
+                    &active_readers,
                 ) {
                     Ok(handle) => stdout_reader = Some(handle),
                     Err(source) => {
@@ -497,6 +509,7 @@ fn spawn_stages(
         children,
         stderr_readers,
         stdout_reader,
+        active_readers,
     })
 }
 
@@ -520,6 +533,7 @@ fn execute(
         &stages,
         abort.as_deref(),
         config.timeout,
+        &spawned.active_readers,
     );
     let mut stage_stderr: Vec<CapturedStream> = spawned
         .stderr_readers
@@ -748,11 +762,12 @@ fn wait_all(
     stages: &[Command],
     abort: Option<&AtomicBool>,
     timeout: Option<Duration>,
+    active_readers: &AtomicUsize,
 ) -> WaitOutcome {
     if abort.is_none() && timeout.is_none() {
         return wait_plain(children, stages);
     }
-    wait_monitored(children, stages, abort, timeout)
+    wait_monitored(children, stages, abort, timeout, active_readers)
 }
 
 fn wait_plain(children: &mut [ManagedChild], stages: &[Command]) -> WaitOutcome {
@@ -783,13 +798,14 @@ fn wait_monitored(
     stages: &[Command],
     abort: Option<&AtomicBool>,
     timeout: Option<Duration>,
+    active_readers: &AtomicUsize,
 ) -> WaitOutcome {
     let deadline = timeout.map(|duration| Instant::now() + duration);
     let mut statuses: Vec<Option<ExitStatus>> = vec![None; children.len()];
 
     loop {
         if abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            kill_unfinished(children, &mut statuses);
+            kill_all_and_reap(children, &mut statuses);
             return WaitOutcome::Aborted;
         }
 
@@ -800,7 +816,7 @@ fn wait_monitored(
                 .iter()
                 .position(Option::is_none)
                 .unwrap_or_else(|| stages.len().saturating_sub(1));
-            kill_unfinished(children, &mut statuses);
+            kill_all_and_reap(children, &mut statuses);
             return WaitOutcome::TimedOut {
                 stage_index,
                 duration,
@@ -816,7 +832,7 @@ fn wait_monitored(
                 Ok(Some(status)) => statuses[index] = Some(status),
                 Ok(None) => any_running = true,
                 Err(source) => {
-                    kill_unfinished(children, &mut statuses);
+                    kill_all_and_reap(children, &mut statuses);
                     return WaitOutcome::Failed(Error::Wait {
                         program: stage.get_program().to_os_string(),
                         source,
@@ -825,12 +841,13 @@ fn wait_monitored(
             }
         }
 
+        let readers_finished = active_readers.load(Ordering::Acquire) == 0;
         if abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            kill_unfinished(children, &mut statuses);
+            kill_all_and_reap(children, &mut statuses);
             return WaitOutcome::Aborted;
         }
 
-        if !any_running {
+        if !any_running && readers_finished {
             return WaitOutcome::Finished(statuses.into_iter().flatten().collect());
         }
 
@@ -838,9 +855,9 @@ fn wait_monitored(
     }
 }
 
-fn kill_unfinished(children: &mut [ManagedChild], statuses: &mut [Option<ExitStatus>]) {
+fn kill_all_and_reap(children: &mut [ManagedChild], statuses: &mut [Option<ExitStatus>]) {
     for (child, status) in children.iter_mut().zip(statuses.iter()) {
-        if status.is_none() {
+        if matches!(child, ManagedChild::Wrapped(_)) || status.is_none() {
             let _ = child.kill();
         }
     }
@@ -892,8 +909,12 @@ fn spawn_reader<R: Read + Send + 'static>(
     limit: Option<usize>,
     policy: OutputLimitPolicy,
     abort: Option<Arc<AtomicBool>>,
+    active_readers: &Arc<AtomicUsize>,
 ) -> io::Result<JoinHandle<CapturedStream>> {
-    thread::Builder::new().spawn(move || {
+    active_readers.fetch_add(1, Ordering::Relaxed);
+    let guard_counter = Arc::clone(active_readers);
+    match thread::Builder::new().spawn(move || {
+        let _guard = ReaderCountGuard(guard_counter);
         let mut buffer = Vec::new();
         let mut truncated = false;
         let mut chunk = [0_u8; 8192];
@@ -936,7 +957,13 @@ fn spawn_reader<R: Read + Send + 'static>(
             truncated,
             overflowed: false,
         }
-    })
+    }) {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            active_readers.fetch_sub(1, Ordering::Release);
+            Err(error)
+        }
+    }
 }
 
 fn finish(reader: JoinHandle<CapturedStream>) -> CapturedStream {
