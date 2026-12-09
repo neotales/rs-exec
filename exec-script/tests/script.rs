@@ -121,6 +121,48 @@ fn pipes_and_short_circuit_chains_work() {
 }
 
 #[test]
+fn missing_command_reports_127_and_or_branch_runs() {
+    let recovered = Runner::new()
+        .templates(false)
+        .output("missing-cmd-xyz || echo or-ok")
+        .expect("|| chain runs after a missing program");
+
+    assert!(recovered.is_ok());
+    assert_eq!(recovered.code, 0);
+    assert!(
+        recovered.text().contains("or-ok"),
+        "stdout was {:?}",
+        recovered.text()
+    );
+
+    let missing = Runner::new()
+        .templates(false)
+        .output("missing-cmd-xyz")
+        .expect("a missing program is not a script error");
+
+    assert_eq!(missing.code, 127);
+    assert!(
+        missing.error_text().contains("missing-cmd-xyz"),
+        "stderr was {:?}",
+        missing.error_text()
+    );
+
+    if which("sh").is_some() {
+        let pipeline = Runner::new()
+            .templates(false)
+            .output("missing-cmd-xyz | sh -c cat")
+            .expect("a missing pipeline stage is not a script error");
+
+        assert_eq!(pipeline.code, 127);
+        assert!(
+            pipeline.error_text().contains("missing-cmd-xyz"),
+            "stderr was {:?}",
+            pipeline.error_text()
+        );
+    }
+}
+
+#[test]
 fn file_redirections_create_append_and_read_stdin() {
     if which("cat").is_none() {
         return;

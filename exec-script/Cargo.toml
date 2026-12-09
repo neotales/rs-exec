@@ -1,7 +1,7 @@
 [package]
 name = "neotales-exec-script"
 description = "Portable command script parser and runner (.vrun) with gotmpl, sprig, env, and dotenv support"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.4"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -13,7 +13,7 @@ categories = ["os", "command-line-utilities"]
 
 [dependencies]
 neotales-args = "0.0.0-alpha.1"
-neotales-exec = { path = "../exec", version = "0.0.0-alpha.3" }
+neotales-exec = { path = "../exec", version = "0.0.0-alpha.4" }
 neotales-env = "0.0.0-alpha.1"
 neotales-dotenv = "0.0.0-alpha.1"
 neotales-sprig = "0.0.0-alpha.1"

@@ -603,7 +603,16 @@ impl ExecState {
 
         let result = exec_pipe.exec();
         writers.join_all();
-        let output = result?;
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                if let Some(code) = unstartable_program_code(&error) {
+                    self.report_start_failure(&error);
+                    return Ok(code);
+                }
+                return Err(Error::Exec(error));
+            }
+        };
 
         if self.capture_stdout {
             append_output(&mut self.stdout, output.stdout, self.max_output_bytes);
@@ -899,7 +908,16 @@ impl ExecState {
 
         let result = built.command.exec();
         writers.join_all();
-        let output = result?;
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                if let Some(code) = unstartable_program_code(&error) {
+                    self.report_start_failure(&error);
+                    return Ok(code);
+                }
+                return Err(Error::Exec(error));
+            }
+        };
 
         if self.capture_stdout && !built.has_stdout_redirect {
             append_output(&mut self.stdout, output.stdout, self.max_output_bytes);
@@ -908,6 +926,24 @@ impl ExecState {
             append_output(&mut self.stderr, output.stderr, self.max_output_bytes);
         }
         Ok(output.code)
+    }
+
+    /// Writes a program start failure to the script standard error, honouring output limits.
+    ///
+    /// The message is kept even when a `||` branch recovers from the failure, so a missing program
+    /// is still diagnosable.
+    fn report_start_failure(&mut self, error: &neotales_exec::Error) {
+        let mut message = error.to_string();
+        message.push('\n');
+        if self.capture_stderr {
+            append_output(
+                &mut self.stderr,
+                message.into_bytes(),
+                self.max_output_bytes,
+            );
+        } else {
+            let _ = std::io::stderr().write_all(message.as_bytes());
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1648,6 +1684,23 @@ fn leading_assignment_count(words: &[Word]) -> usize {
         .iter()
         .take_while(|word| is_assignment_word(word))
         .count()
+}
+
+/// Maps a program that could not be started to the status POSIX shells report: `127` when the
+/// program does not exist and `126` when it exists but cannot be executed.
+///
+/// Returns `None` for every other failure, so timeouts, output limits, wait failures, and signals
+/// stay script errors.
+fn unstartable_program_code(error: &neotales_exec::Error) -> Option<i32> {
+    match error {
+        neotales_exec::Error::NotFound { .. } => Some(127),
+        neotales_exec::Error::Spawn { source, .. } => match source.kind() {
+            std::io::ErrorKind::NotFound => Some(127),
+            std::io::ErrorKind::PermissionDenied => Some(126),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn is_builtin(program: &str) -> bool {
