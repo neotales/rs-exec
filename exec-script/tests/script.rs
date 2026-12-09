@@ -1221,6 +1221,205 @@ fn try_catch_numbered_arms_select_by_exit_code() {
 }
 
 #[test]
+fn semicolons_separate_statements_on_one_line() {
+    let out = Runner::new()
+        .env("PATH", "")
+        .output("echo a; echo b; echo http://example.com; echo a,b;")
+        .expect("run semicolons");
+
+    assert!(out.is_ok(), "stderr: {}", out.error_text());
+    assert_eq!(out.lines(), ["a", "b", "http://example.com", "a,b"]);
+}
+
+#[test]
+fn switch_case_break_fallthrough_and_default_work_with_empty_path() {
+    let out = Runner::new()
+        .env("PATH", "")
+        .output(
+            r#"
+            switch ("a") { case "a": echo hit; break; case "b": echo no; default: echo def }
+            KIND="a"
+            switch ($KIND) {
+            case "a":
+                echo hit-var
+                break
+            case "b":
+                echo no
+            default:
+                echo def
+            }
+            switch ("match4") {
+            case "match4", "match5":
+                echo multi-four
+            }
+            switch ("match5") {
+            case "match4", "match5":
+                echo multi-five
+            }
+            switch ("m") {
+            case "m" :
+                echo spaced-colon
+            }
+            switch ("x") {
+            case "x":
+                echo before-fall
+                fallthrough:
+            case "y":
+                echo after-fall
+            }
+            switch ("x") {
+            case "x":
+                echo before-fall-semi
+                fallthrough;
+            case "y":
+                echo after-fall-semi
+            }
+            switch ("zzz") {
+            case "nope":
+                echo no
+            default:
+                echo only-default
+            }
+            switch ("zzz") {
+            case "nope":
+                echo no
+            }
+            echo "end:$EXIT_CODE"
+            "#,
+        )
+        .expect("run switch");
+
+    assert!(out.is_ok(), "stderr: {}", out.error_text());
+    assert_eq!(
+        out.lines(),
+        [
+            "hit",
+            "hit-var",
+            "multi-four",
+            "multi-five",
+            "spaced-colon",
+            "before-fall",
+            "after-fall",
+            "before-fall-semi",
+            "after-fall-semi",
+            "only-default",
+            "end:0",
+        ]
+    );
+}
+
+#[test]
+fn switch_break_and_return_control_flow_with_empty_path() {
+    let out = Runner::new()
+        .env("PATH", "")
+        .output(
+            r#"
+            switch ("outer") {
+            case "outer":
+                echo "outer-before"
+                switch ("inner") {
+                case "inner":
+                    echo "inner"
+                    break
+                }
+                echo "outer-after"
+                break
+            }
+            echo "done"
+
+            switch ("a") {
+            case "a":
+                echo "before-return"
+                return
+            default:
+                echo "no"
+            }
+            echo "skipped"
+            "#,
+        )
+        .expect("run control flow");
+
+    assert_eq!(out.code, 0, "stderr: {}", out.error_text());
+    assert_eq!(
+        out.lines(),
+        [
+            "outer-before",
+            "inner",
+            "outer-after",
+            "done",
+            "before-return"
+        ]
+    );
+
+    let nested_break = Runner::new()
+        .env("PATH", "")
+        .output(
+            r#"
+            switch ("o") {
+            case "o":
+                if true {
+                    echo "in-if"
+                    break
+                }
+                echo "after-if"
+                try {
+                    echo "in-try"
+                    break
+                } catch {
+                    echo "caught"
+                }
+                echo "after-try"
+                break
+            }
+            echo "after-switch"
+            "#,
+        )
+        .expect("run nested break");
+
+    assert_eq!(
+        nested_break.code,
+        0,
+        "stderr: {}",
+        nested_break.error_text()
+    );
+    assert_eq!(
+        nested_break.lines(),
+        ["in-if", "after-switch"],
+        "stderr: {}",
+        nested_break.error_text()
+    );
+
+    let code_two = Runner::new()
+        .env("PATH", "")
+        .output("return 2\necho skipped")
+        .expect("run return 2");
+
+    assert_eq!(code_two.code, 2);
+    assert!(code_two.lines().is_empty(), "stdout: {}", code_two.text());
+}
+
+#[test]
+fn switch_syntax_errors_are_rejected() {
+    for source in [
+        "switch (x) { }",
+        "break",
+        "(break)",
+        "switch (x) { case \"a\": break } break",
+        "switch (x) { case \"a\": fallthrough }",
+        "switch (x) { case \"a\": echo a; fallthrough; echo b }",
+        "switch (x) { default: echo a; default: echo b }",
+        "switch (x) { default: echo a; case \"b\": echo b }",
+        "switch x { case \"a\": echo a }",
+        "switch (x { case \"a\": echo a }",
+        "switch (x) { case \"a\" echo a }",
+        "switch (x) { case : echo a }",
+    ] {
+        let err = Script::parse(source).expect_err("invalid switch");
+        assert!(matches!(err, Error::Parse { .. }), "source: {source}");
+    }
+}
+
+#[test]
 fn external_executables_take_precedence_over_fallback_builtins() {
     use std::os::unix::fs::PermissionsExt;
 

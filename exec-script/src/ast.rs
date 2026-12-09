@@ -72,6 +72,10 @@ pub enum Node {
     If(IfExpr),
     /// A `try { ... } catch ... { ... }` block that handles a bad exit code.
     Try(TryExpr),
+    /// A `switch` statement with `case` / `default` arms.
+    Switch(SwitchExpr),
+    /// `break`: leaves the innermost `switch`.
+    Break,
 }
 
 /// A conditional `if` / `elseif` / `else` statement with `{ ... }` blocks.
@@ -112,6 +116,30 @@ pub struct CatchArm {
     pub codes: Vec<i32>,
     /// Statements run when this arm matches.
     pub body: Script,
+}
+
+/// A `switch ( WORD ) { case ... }` statement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SwitchExpr {
+    /// Subject word, expanded once before matching.
+    pub subject: Word,
+    /// Arms in source order; a `default` arm, when present, is last.
+    pub arms: Vec<SwitchArm>,
+    /// Redirections attached after the closing `}`.
+    pub redirects: Vec<Redirect>,
+}
+
+/// One `case` or `default` arm in a [`SwitchExpr`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SwitchArm {
+    /// Labels compared against the subject. Empty for `default`.
+    pub labels: Vec<Word>,
+    /// Whether this arm is `default`.
+    pub is_default: bool,
+    /// Statements run when this arm matches or is fallen into.
+    pub body: Script,
+    /// Whether the body ended with `fallthrough`, continuing into the next arm.
+    pub fallthrough: bool,
 }
 
 /// A condition evaluated by an `if` or `elseif` branch.

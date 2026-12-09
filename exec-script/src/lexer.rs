@@ -288,7 +288,16 @@ impl Lexer<'_> {
                         buf.push(c);
                         self.advance();
                     }
-                    if !buf.is_empty() {
+                    // Keep a trailing unquoted ':' or ',' as its own part so `case` labels can
+                    // strip it without touching punctuation inside quotes.
+                    let at_word_end = self.peek().is_none_or(is_word_delimiter);
+                    if at_word_end && matches!(buf.chars().last(), Some(':' | ',')) {
+                        let punct = buf.pop().expect("checked trailing punctuation");
+                        if !buf.is_empty() {
+                            push_part(&mut parts, WordPart::Expandable(buf));
+                        }
+                        parts.push(WordPart::Literal(punct.to_string()));
+                    } else if !buf.is_empty() {
                         push_part(&mut parts, WordPart::Expandable(buf));
                     }
                 }

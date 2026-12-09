@@ -6,9 +6,10 @@
 //! utilities (`echo`, `cat`, `print`, `printf`, `which`, `mkdir`), pipelines (`|`),
 //! short-circuiting boolean chains (`&&`, `||`), parenthesized subshell groups `( ... )`,
 //! `if`/`elseif`/`else` conditionals, `try { ... } catch ... { ... }` exit-code handling,
+//! `switch` / `case` / `default` matching with `fallthrough`, `break`, and `return`,
 //! `$( ... )` command substitution, file and stderr redirections (`>`, `>>`, `2>`,
 //! `2>>`, `<`), `< (command)` process-substitution input, and Go template pre-rendering via
-//! `neotales-gotmpl` with `neotales-sprig` helpers.
+//! `neotales-gotmpl` with `neotales-sprig` helpers. `;` separates statements on one line.
 #![doc = include_str!("../README.md")]
 
 mod ast;
@@ -22,7 +23,7 @@ mod template;
 
 pub use ast::{
     CatchArm, CommandExpr, CompareOp, Condition, IfBranch, IfExpr, List, ListOp, Node, Pipeline,
-    Redirect, Script, TestOp, TryExpr, Word, WordPart,
+    Redirect, Script, SwitchArm, SwitchExpr, TestOp, TryExpr, Word, WordPart,
 };
 pub use error::Error;
 pub use neotales_args::{ArgValue, Args, ParsedArgs, parse as parse_args, split as split_args};

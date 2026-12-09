@@ -18,7 +18,7 @@ use neotales_gotmpl::Value;
 
 use crate::ast::{
     CommandExpr, CompareOp, Condition, IfExpr, List, ListOp, MAX_NESTING_DEPTH, Node, Pipeline,
-    Redirect, Script, TestOp, TryExpr, Word, WordPart,
+    Redirect, Script, SwitchExpr, TestOp, TryExpr, Word, WordPart,
 };
 use crate::builtins::{is_fallback_builtin, run_fallback};
 use crate::error::Error;
@@ -394,6 +394,7 @@ impl Runner {
             fail_fast: self.fail_fast,
             stdin_bytes: None,
             exited: None,
+            breaking: false,
             last_subst_code: Cell::new(None),
             depth: 0,
         };
@@ -411,6 +412,8 @@ impl Runner {
     }
 }
 
+// The capture and control-flow flags are independent toggles, not states of one machine.
+#[allow(clippy::struct_excessive_bools)]
 struct ExecState {
     env: Rc<RefCell<BTreeMap<String, String>>>,
     cwd: PathBuf,
@@ -425,6 +428,7 @@ struct ExecState {
     fail_fast: bool,
     stdin_bytes: Option<Vec<u8>>,
     exited: Option<i32>,
+    breaking: bool,
     last_subst_code: Cell<Option<i32>>,
     depth: usize,
 }
@@ -461,6 +465,7 @@ impl ExecState {
             fail_fast: self.fail_fast,
             stdin_bytes,
             exited: None,
+            breaking: false,
             last_subst_code: Cell::new(None),
             depth,
         }
@@ -479,7 +484,7 @@ impl ExecState {
         for list in &script.statements {
             last_code = self.run_list(list)?;
             self.set_exit_code(last_code);
-            if self.exited.is_some() || (self.fail_fast && last_code != 0) {
+            if self.exited.is_some() || self.breaking || (self.fail_fast && last_code != 0) {
                 break;
             }
         }
@@ -489,7 +494,7 @@ impl ExecState {
     fn run_list(&mut self, list: &List) -> Result<i32, Error> {
         let mut code = self.run_pipeline(&list.first)?;
         self.set_exit_code(code);
-        if self.exited.is_some() {
+        if self.exited.is_some() || self.breaking {
             return Ok(code);
         }
         for (op, pipeline) in &list.rest {
@@ -500,7 +505,7 @@ impl ExecState {
             if should_run {
                 code = self.run_pipeline(pipeline)?;
                 self.set_exit_code(code);
-                if self.exited.is_some() {
+                if self.exited.is_some() || self.breaking {
                     return Ok(code);
                 }
             }
@@ -542,6 +547,7 @@ impl ExecState {
                 fail_fast: self.fail_fast,
                 stdin_bytes: next_stdin.take(),
                 exited: None,
+                breaking: false,
                 last_subst_code: Cell::new(None),
                 depth: self.depth + 1,
             };
@@ -558,6 +564,10 @@ impl ExecState {
             if let Some(code) = sub.exited {
                 self.exited = Some(code);
                 last_code = code;
+                break;
+            }
+            if sub.breaking {
+                self.breaking = true;
                 break;
             }
         }
@@ -631,7 +641,112 @@ impl ExecState {
             Node::Group { script, redirects } => self.run_group(script, redirects),
             Node::If(if_expr) => self.run_if(if_expr),
             Node::Try(try_expr) => self.run_try(try_expr),
+            Node::Switch(switch_expr) => self.run_switch(switch_expr),
+            Node::Break => {
+                self.breaking = true;
+                Ok(0)
+            }
         }
+    }
+
+    fn run_switch(&mut self, switch_expr: &SwitchExpr) -> Result<i32, Error> {
+        self.check_depth()?;
+
+        if switch_expr.redirects.is_empty() {
+            self.depth += 1;
+            let result = self.run_switch_arms(switch_expr);
+            self.depth -= 1;
+            return result;
+        }
+
+        let io = self.collect_block_redirects(&switch_expr.redirects)?;
+        let capture_stdout = self.capture_stdout || !io.stdout_targets.is_empty();
+        let capture_stderr = self.capture_stderr || !io.stderr_targets.is_empty();
+        let mut sub = Self {
+            env: Rc::clone(&self.env),
+            cwd: self.cwd.clone(),
+            dir_stack: self.dir_stack.clone(),
+            old_cwd: self.old_cwd.clone(),
+            args: self.args.clone(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            capture_stdout,
+            capture_stderr,
+            max_output_bytes: self.max_output_bytes,
+            fail_fast: self.fail_fast,
+            stdin_bytes: io.stdin_data,
+            exited: None,
+            breaking: false,
+            last_subst_code: Cell::new(None),
+            depth: self.depth + 1,
+        };
+        let code = sub.run_switch_arms(switch_expr)?;
+        self.cwd = sub.cwd;
+        self.dir_stack = sub.dir_stack;
+        self.old_cwd = sub.old_cwd;
+        self.exited = sub.exited;
+        self.breaking = sub.breaking;
+        self.flush_block_outputs(
+            &io.stdout_targets,
+            &io.stderr_targets,
+            sub.stdout,
+            sub.stderr,
+        )?;
+        Ok(code)
+    }
+
+    /// Expands the switch subject once, then runs the matching arm and any arms it falls through
+    /// into. `break` only stops this switch; it is cleared before control returns.
+    fn run_switch_arms(&mut self, switch_expr: &SwitchExpr) -> Result<i32, Error> {
+        let subject = self.expand_word(&switch_expr.subject)?;
+        let mut matched = None;
+        'arms: for (index, arm) in switch_expr.arms.iter().enumerate() {
+            if arm.is_default {
+                continue;
+            }
+            for label in &arm.labels {
+                if self.expand_word(label)? == subject {
+                    matched = Some(index);
+                    break 'arms;
+                }
+            }
+        }
+        let Some(first) =
+            matched.or_else(|| switch_expr.arms.iter().position(|arm| arm.is_default))
+        else {
+            return Ok(0);
+        };
+
+        let mut index = first;
+        let mut status = 0;
+        loop {
+            let arm = &switch_expr.arms[index];
+            self.breaking = false;
+            for list in &arm.body.statements {
+                let code = self.run_list(list)?;
+                if self.breaking || self.exited.is_some() {
+                    break;
+                }
+                status = code;
+                self.set_exit_code(status);
+                if self.fail_fast && status != 0 {
+                    break;
+                }
+            }
+
+            let broke = self.breaking;
+            self.breaking = false;
+            if self.exited.is_some() || broke {
+                break;
+            }
+            if arm.fallthrough && index + 1 < switch_expr.arms.len() {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+
+        Ok(status)
     }
 
     fn run_try(&mut self, try_expr: &TryExpr) -> Result<i32, Error> {
@@ -661,6 +776,7 @@ impl ExecState {
             fail_fast: self.fail_fast,
             stdin_bytes: io.stdin_data,
             exited: None,
+            breaking: false,
             last_subst_code: Cell::new(None),
             depth: self.depth + 1,
         };
@@ -669,6 +785,7 @@ impl ExecState {
         self.dir_stack = sub.dir_stack;
         self.old_cwd = sub.old_cwd;
         self.exited = sub.exited;
+        self.breaking = sub.breaking;
         self.flush_block_outputs(
             &io.stdout_targets,
             &io.stderr_targets,
@@ -687,7 +804,7 @@ impl ExecState {
         self.fail_fast = saved_fail_fast;
         let body_code = body?;
 
-        if self.exited.is_some() || body_code == 0 {
+        if self.exited.is_some() || self.breaking || body_code == 0 {
             return Ok(body_code);
         }
 
@@ -741,6 +858,7 @@ impl ExecState {
             fail_fast: self.fail_fast,
             stdin_bytes: io.stdin_data,
             exited: None,
+            breaking: false,
             last_subst_code: Cell::new(None),
             depth: self.depth + 1,
         };
@@ -749,6 +867,7 @@ impl ExecState {
         self.dir_stack = sub.dir_stack;
         self.old_cwd = sub.old_cwd;
         self.exited = sub.exited;
+        self.breaking = sub.breaking;
         self.flush_block_outputs(
             &io.stdout_targets,
             &io.stderr_targets,
@@ -944,6 +1063,7 @@ impl ExecState {
             self.dir_stack = sub.dir_stack;
             self.old_cwd = sub.old_cwd;
             self.exited = sub.exited;
+            self.breaking = sub.breaking;
             append_output(&mut self.stdout, sub.stdout, self.max_output_bytes);
             append_output(&mut self.stderr, sub.stderr, self.max_output_bytes);
             return Ok(code);
@@ -1177,6 +1297,7 @@ impl ExecState {
             "pushd" => self.builtin_pushd(&expr.words[1..])?,
             "popd" => self.builtin_popd(&expr.words[1..])?,
             "exit" => (self.builtin_exit(&expr.words[1..])?, Vec::new()),
+            "return" => (self.builtin_return(&expr.words[1..])?, Vec::new()),
             "true" => (0, Vec::new()),
             "false" => (1, Vec::new()),
             _ => unreachable!("is_builtin checked"),
@@ -1226,6 +1347,28 @@ impl ExecState {
             _ => {
                 return Err(Error::Builtin {
                     name: "exit".to_owned(),
+                    message: format!("expected at most 1 argument, got {}", args.len()),
+                });
+            }
+        };
+        self.set_exit_code(code);
+        self.exited = Some(code);
+        Ok(code)
+    }
+
+    fn builtin_return(&mut self, args: &[Word]) -> Result<i32, Error> {
+        let code = match args {
+            [] => 0,
+            [word] => {
+                let raw = self.expand_word(word)?;
+                raw.trim().parse::<i32>().map_err(|_| Error::Builtin {
+                    name: "return".to_owned(),
+                    message: format!("invalid return code '{raw}'"),
+                })?
+            }
+            _ => {
+                return Err(Error::Builtin {
+                    name: "return".to_owned(),
                     message: format!("expected at most 1 argument, got {}", args.len()),
                 });
             }
@@ -1785,6 +1928,7 @@ fn is_builtin(program: &str) -> bool {
             | "pushd"
             | "popd"
             | "exit"
+            | "return"
             | "true"
             | "false"
     )

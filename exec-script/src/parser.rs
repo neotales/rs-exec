@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::ast::{
     CatchArm, CommandExpr, CompareOp, Condition, IfBranch, IfExpr, List, ListOp, MAX_NESTING_DEPTH,
-    Node, Pipeline, Redirect, Script, TestOp, TryExpr, Word, WordPart,
+    Node, Pipeline, Redirect, Script, SwitchArm, SwitchExpr, TestOp, TryExpr, Word, WordPart,
 };
 use crate::error::Error;
 use crate::lexer::{Token, TokenKind};
@@ -28,6 +28,7 @@ pub(crate) fn parse_tokens_with_depth(tokens: &[Token], depth: usize) -> Result<
         tokens,
         pos: 0,
         depth,
+        switch_depth: 0,
     };
     let script = parser.parse_script(StopAt::Eof)?;
     if let Some(token) = parser.peek() {
@@ -44,6 +45,7 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     depth: usize,
+    switch_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -182,6 +184,8 @@ impl<'a> Parser<'a> {
             match word_as_keyword(word) {
                 Some("if") => return self.parse_if(),
                 Some("try") => return self.parse_try(),
+                Some("switch") => return self.parse_switch(),
+                Some("break") => return self.parse_break(),
                 _ => {}
             }
         }
@@ -222,7 +226,12 @@ impl<'a> Parser<'a> {
         let open_col = open.column;
         self.enter_nesting(open_line, open_col)?;
 
-        let script = self.parse_script(StopAt::RParen)?;
+        // `break` only applies to a switch in the same script, not to a subshell group.
+        let saved_switch_depth = self.switch_depth;
+        self.switch_depth = 0;
+        let script = self.parse_script(StopAt::RParen);
+        self.switch_depth = saved_switch_depth;
+        let script = script?;
         self.leave_nesting();
         let Some(close) = self.peek() else {
             return Err(Error::Parse {
@@ -425,6 +434,338 @@ impl<'a> Parser<'a> {
             });
         }
         Ok(CatchArm { codes, body })
+    }
+
+    fn parse_break(&mut self) -> Result<Node, Error> {
+        let tok = self.advance().expect("checked break keyword");
+        if self.switch_depth == 0 {
+            return Err(Error::Parse {
+                line: tok.line,
+                column: tok.column,
+                message: "'break' outside a switch".to_owned(),
+            });
+        }
+        if let Some(next) = self.peek()
+            && matches!(next.kind, TokenKind::Word(_))
+        {
+            return Err(Error::Parse {
+                line: next.line,
+                column: next.column,
+                message: "'break' takes no arguments".to_owned(),
+            });
+        }
+        Ok(Node::Break)
+    }
+
+    fn parse_switch(&mut self) -> Result<Node, Error> {
+        let switch_tok = self.advance().expect("checked switch keyword");
+        self.enter_nesting(switch_tok.line, switch_tok.column)?;
+        self.switch_depth += 1;
+        let result = self.parse_switch_inner(switch_tok);
+        self.switch_depth = self.switch_depth.saturating_sub(1);
+        self.leave_nesting();
+        result
+    }
+
+    fn parse_switch_inner(&mut self, switch_tok: &Token) -> Result<Node, Error> {
+        let (subject, brace_line, brace_col) = self.parse_switch_header(switch_tok)?;
+
+        let mut arms: Vec<SwitchArm> = Vec::new();
+        let mut default_seen = false;
+
+        loop {
+            self.skip_separators();
+            let Some(tok) = self.peek() else {
+                return Err(Error::Parse {
+                    line: brace_line,
+                    column: brace_col,
+                    message: "unclosed switch '{'".to_owned(),
+                });
+            };
+            if tok.kind == TokenKind::RBrace {
+                self.advance();
+                break;
+            }
+            arms.push(self.parse_switch_arm(tok, brace_line, brace_col, &mut default_seen)?);
+        }
+
+        if arms.is_empty() {
+            return Err(Error::Parse {
+                line: brace_line,
+                column: brace_col,
+                message: "empty switch block".to_owned(),
+            });
+        }
+        if let Some(last) = arms.last()
+            && last.fallthrough
+        {
+            return Err(Error::Parse {
+                line: switch_tok.line,
+                column: switch_tok.column,
+                message: "'fallthrough' in the last switch arm".to_owned(),
+            });
+        }
+
+        let redirects = self.parse_trailing_redirects()?;
+        Ok(Node::Switch(SwitchExpr {
+            subject,
+            arms,
+            redirects,
+        }))
+    }
+
+    /// Parses `( WORD ) {` and returns the subject plus the opening brace position.
+    fn parse_switch_header(&mut self, switch_tok: &Token) -> Result<(Word, usize, usize), Error> {
+        let Some(open) = self.peek() else {
+            return Err(Error::Parse {
+                line: switch_tok.line,
+                column: switch_tok.column,
+                message: "expected '(' after 'switch'".to_owned(),
+            });
+        };
+        if open.kind != TokenKind::LParen {
+            return Err(Error::Parse {
+                line: open.line,
+                column: open.column,
+                message: format!(
+                    "expected '(' after 'switch', found {}",
+                    describe_token(&open.kind)
+                ),
+            });
+        }
+        self.advance();
+
+        let Some(subject_tok) = self.peek() else {
+            return Err(Error::Parse {
+                line: switch_tok.line,
+                column: switch_tok.column,
+                message: "expected a switch subject".to_owned(),
+            });
+        };
+        let TokenKind::Word(subject) = &subject_tok.kind else {
+            return Err(Error::Parse {
+                line: subject_tok.line,
+                column: subject_tok.column,
+                message: format!(
+                    "expected a switch subject, found {}",
+                    describe_token(&subject_tok.kind)
+                ),
+            });
+        };
+        let subject = subject.clone();
+        self.advance();
+
+        let Some(close) = self.peek() else {
+            return Err(Error::Parse {
+                line: switch_tok.line,
+                column: switch_tok.column,
+                message: "expected ')' after the switch subject".to_owned(),
+            });
+        };
+        if close.kind != TokenKind::RParen {
+            return Err(Error::Parse {
+                line: close.line,
+                column: close.column,
+                message: format!(
+                    "expected ')' after the switch subject, found {}",
+                    describe_token(&close.kind)
+                ),
+            });
+        }
+        self.advance();
+
+        self.skip_newlines();
+        let Some(brace) = self.peek() else {
+            return Err(Error::Parse {
+                line: switch_tok.line,
+                column: switch_tok.column,
+                message: "expected '{' after the switch subject".to_owned(),
+            });
+        };
+        if brace.kind != TokenKind::LBrace {
+            return Err(Error::Parse {
+                line: brace.line,
+                column: brace.column,
+                message: format!(
+                    "expected '{{' after the switch subject, found {}",
+                    describe_token(&brace.kind)
+                ),
+            });
+        }
+        let brace_line = brace.line;
+        let brace_col = brace.column;
+        self.advance();
+        Ok((subject, brace_line, brace_col))
+    }
+
+    fn parse_switch_arm(
+        &mut self,
+        tok: &Token,
+        brace_line: usize,
+        brace_col: usize,
+        default_seen: &mut bool,
+    ) -> Result<SwitchArm, Error> {
+        match token_keyword_trimmed(tok) {
+            Some("case") => {
+                if *default_seen {
+                    return Err(Error::Parse {
+                        line: tok.line,
+                        column: tok.column,
+                        message: "'case' after 'default'".to_owned(),
+                    });
+                }
+                let case_tok = self.advance().expect("checked case keyword");
+                let labels = self.parse_case_labels(case_tok)?;
+                let mut body = self.parse_switch_arm_body(brace_line, brace_col)?;
+                let fallthrough = take_fallthrough(&mut body, case_tok.line, case_tok.column)?;
+                Ok(SwitchArm {
+                    labels,
+                    is_default: false,
+                    body,
+                    fallthrough,
+                })
+            }
+            Some("default") => {
+                if *default_seen {
+                    return Err(Error::Parse {
+                        line: tok.line,
+                        column: tok.column,
+                        message: "duplicate 'default'".to_owned(),
+                    });
+                }
+                *default_seen = true;
+                let default_tok = self.advance().expect("checked default keyword");
+                self.parse_default_colon(default_tok)?;
+                let mut body = self.parse_switch_arm_body(brace_line, brace_col)?;
+                let fallthrough =
+                    take_fallthrough(&mut body, default_tok.line, default_tok.column)?;
+                Ok(SwitchArm {
+                    labels: Vec::new(),
+                    is_default: true,
+                    body,
+                    fallthrough,
+                })
+            }
+            _ => Err(Error::Parse {
+                line: tok.line,
+                column: tok.column,
+                message: format!(
+                    "expected 'case', 'default', or '}}', found {}",
+                    describe_token(&tok.kind)
+                ),
+            }),
+        }
+    }
+
+    fn parse_default_colon(&mut self, default_tok: &Token) -> Result<(), Error> {
+        let glued_colon = matches!(
+            &default_tok.kind,
+            TokenKind::Word(word) if word_has_trailing_colon(word)
+        );
+        if glued_colon {
+            return Ok(());
+        }
+        let Some(colon) = self.peek() else {
+            return Err(Error::Parse {
+                line: default_tok.line,
+                column: default_tok.column,
+                message: "expected ':' after 'default'".to_owned(),
+            });
+        };
+        if !matches!(&colon.kind, TokenKind::Word(word) if word_is_punct(word, ":")) {
+            return Err(Error::Parse {
+                line: colon.line,
+                column: colon.column,
+                message: "expected ':' after 'default'".to_owned(),
+            });
+        }
+        self.advance();
+        Ok(())
+    }
+
+    fn parse_case_labels(&mut self, case_tok: &Token) -> Result<Vec<Word>, Error> {
+        let mut labels = Vec::new();
+        loop {
+            let Some(tok) = self.peek() else {
+                return Err(Error::Parse {
+                    line: case_tok.line,
+                    column: case_tok.column,
+                    message: "expected ':' after 'case'".to_owned(),
+                });
+            };
+            let TokenKind::Word(word) = &tok.kind else {
+                return Err(Error::Parse {
+                    line: tok.line,
+                    column: tok.column,
+                    message: format!(
+                        "expected a case label or ':', found {}",
+                        describe_token(&tok.kind)
+                    ),
+                });
+            };
+            let mut parts = word.parts.clone();
+            self.advance();
+
+            let colon = word_has_trailing_colon(word);
+            if colon {
+                parts.pop();
+            }
+            if parts.len() == 1 && matches!(&parts[0], WordPart::Literal(text) if text == ",") {
+                if colon {
+                    break;
+                }
+                continue;
+            }
+            if parts.is_empty() {
+                // The label list ended with a standalone ':'.
+                break;
+            }
+            if matches!(parts.last(), Some(WordPart::Literal(text)) if text == ",") {
+                parts.pop();
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            labels.push(Word { parts });
+            if colon {
+                break;
+            }
+        }
+
+        if labels.is_empty() {
+            return Err(Error::Parse {
+                line: case_tok.line,
+                column: case_tok.column,
+                message: "'case' needs at least one label".to_owned(),
+            });
+        }
+        Ok(labels)
+    }
+
+    fn parse_switch_arm_body(
+        &mut self,
+        brace_line: usize,
+        brace_col: usize,
+    ) -> Result<Script, Error> {
+        let mut statements = Vec::new();
+        loop {
+            self.skip_separators();
+            let Some(tok) = self.peek() else {
+                return Err(Error::Parse {
+                    line: brace_line,
+                    column: brace_col,
+                    message: "unclosed switch '{'".to_owned(),
+                });
+            };
+            if tok.kind == TokenKind::RBrace {
+                break;
+            }
+            if matches!(token_keyword_trimmed(tok), Some("case" | "default")) {
+                break;
+            }
+            statements.push(self.parse_list()?);
+        }
+        Ok(Script { statements })
     }
 
     fn parse_brace_block(&mut self, kw_line: usize, kw_col: usize) -> Result<Script, Error> {
@@ -788,6 +1129,71 @@ fn word_as_keyword(word: &Word) -> Option<&str> {
 
 fn token_is_keyword(token: &Token, keyword: &str) -> bool {
     matches!(&token.kind, TokenKind::Word(word) if word_as_keyword(word) == Some(keyword))
+}
+
+/// Returns the keyword text of a word token, ignoring a trailing glued `:` or `,` part.
+fn token_keyword_trimmed(token: &Token) -> Option<&str> {
+    let TokenKind::Word(word) = &token.kind else {
+        return None;
+    };
+    match word.parts.as_slice() {
+        [WordPart::Expandable(text)] => Some(text.as_str()),
+        [WordPart::Expandable(text), WordPart::Literal(punct)] if punct == ":" || punct == "," => {
+            Some(text.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn word_has_trailing_colon(word: &Word) -> bool {
+    matches!(word.parts.last(), Some(WordPart::Literal(text)) if text == ":")
+}
+
+fn word_is_punct(word: &Word, punct: &str) -> bool {
+    matches!(word.parts.as_slice(), [WordPart::Literal(text)] if text == punct)
+}
+
+fn is_fallthrough_statement(list: &List) -> bool {
+    list.rest.is_empty()
+        && list.first.stages.len() == 1
+        && matches!(&list.first.stages[0], Node::Command(expr)
+            if expr.redirects.is_empty()
+                && expr.words.len() == 1
+                && is_fallthrough_word(&expr.words[0]))
+}
+
+fn is_fallthrough_word(word: &Word) -> bool {
+    match word.parts.as_slice() {
+        [WordPart::Expandable(text)] => text == "fallthrough",
+        [WordPart::Expandable(text), WordPart::Literal(punct)] => {
+            text == "fallthrough" && punct == ":"
+        }
+        _ => false,
+    }
+}
+
+/// Removes a trailing `fallthrough` statement from an arm body and reports whether it was there.
+fn take_fallthrough(body: &mut Script, line: usize, column: usize) -> Result<bool, Error> {
+    let positions: Vec<usize> = body
+        .statements
+        .iter()
+        .enumerate()
+        .filter(|(_, statement)| is_fallthrough_statement(statement))
+        .map(|(index, _)| index)
+        .collect();
+
+    match positions.as_slice() {
+        [] => Ok(false),
+        [only] if *only + 1 == body.statements.len() => {
+            body.statements.pop();
+            Ok(true)
+        }
+        _ => Err(Error::Parse {
+            line,
+            column,
+            message: "'fallthrough' must be the last statement of the case".to_owned(),
+        }),
+    }
 }
 
 fn token_compare_op(kind: &TokenKind) -> Option<CompareOp> {

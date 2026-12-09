@@ -19,11 +19,12 @@ cargo add neotales-exec-script
 
 **Run portable scripts without a system shell.** Scripts run directly through `neotales-exec` and
 support pipelines (`|`), short-circuiting boolean chains (`&&`, `||`), parenthesized subshell
-groups `( ... )`, bash-style `\` line continuations, single and double quotes, `$VAR` / `${VAR}`
-expansion, bare and command-scoped assignments (`MY_VAR="$(echo "whatever")"`), `$( ... )` command
-substitution, `if`, `elseif` (`elif`, `else if`), and `else` blocks with `{ }`, `try` / `catch`
-blocks that handle a bad exit code, file redirections (`>`, `>>`, `2>`, `2>>`, `<`), and
-`< (command)` input substitution.
+groups `( ... )`, `;` as a statement separator on one line, bash-style `\` line continuations,
+single and double quotes, `$VAR` / `${VAR}` expansion, bare and command-scoped assignments
+(`MY_VAR="$(echo "whatever")"`), `$( ... )` command substitution, `if`, `elseif` (`elif`,
+`else if`), and `else` blocks with `{ }`, `try` / `catch` blocks that handle a bad exit code,
+`switch` / `case` / `default` matching with `fallthrough`, `break`, and `return`, file
+redirections (`>`, `>>`, `2>`, `2>>`, `<`), and `< (command)` input substitution.
 
 ```rust,no_run
 use neotales_exec_script::Runner;
@@ -59,6 +60,7 @@ builtins that work identically across Linux, macOS, and Windows:
 | `pwd` and `cwd` | Prints the current script working directory (supports `>`, `\|`, `$( ... )`). |
 | `pushd [DIR]` / `popd` | Pushes, swaps, or pops directories on an isolated per-subshell stack and prints it. |
 | `exit [CODE]` | Exits the current script or `( ... )` subshell with `CODE` (defaults to `EXIT_CODE`). |
+| `return [CODE]` | Leaves the current script or `( ... )` subshell with `CODE` (defaults to `0`), like `exit`. |
 | `true` / `false` | Always available regardless of `PATH`; extra arguments are ignored. `true` exits 0 and `false` exits 1, both without output. |
 
 **Portable fallback utilities when missing from `PATH`.** If `echo`, `cat`, `print`, `printf`,
@@ -132,6 +134,37 @@ let out = Runner::new()
 
 assert!(out.is_ok());
 assert_eq!(out.text().trim(), "missing: 127");
+```
+
+**Branch on a value with `switch` / `case`.** The subject in `switch ( WORD )` is expanded once and
+compared as an exact string against each label; there is no glob or regex matching. Several labels
+may share an arm (`,`-separated), `default:` handles the rest, and `fallthrough` continues into the
+next arm. A case ends automatically at the next arm, and `break` leaves the innermost `switch`.
+`return` leaves the current script or `( ... )` group, while `exit` still leaves the whole script.
+
+```rust
+use neotales_exec_script::Runner;
+
+let out = Runner::new()
+    .env("PATH", "")
+    .output(
+        r#"
+        KIND="match5"
+        switch ($KIND) {
+        case "match4", "match5":
+            echo "multi"
+            fallthrough
+        case "other":
+            echo "after"
+        default:
+            echo "default"
+        }
+        "#,
+    )
+    .unwrap();
+
+assert!(out.is_ok());
+assert_eq!(out.lines(), ["multi", "after"]);
 ```
 
 Enable `Runner::fail_fast(true)` to stop after the first failing top-level statement.
