@@ -21,8 +21,9 @@ cargo add neotales-exec-script
 support pipelines (`|`), short-circuiting boolean chains (`&&`, `||`), parenthesized subshell
 groups `( ... )`, bash-style `\` line continuations, single and double quotes, `$VAR` / `${VAR}`
 expansion, bare and command-scoped assignments (`MY_VAR="$(echo "whatever")"`), `$( ... )` command
-substitution, `if`, `elseif` (`elif`, `else if`), and `else` blocks with `{ }`, file redirections
-(`>`, `>>`, `2>`, `2>>`, `<`), and `< (command)` input substitution.
+substitution, `if`, `elseif` (`elif`, `else if`), and `else` blocks with `{ }`, `try` / `catch`
+blocks that handle a bad exit code, file redirections (`>`, `>>`, `2>`, `2>>`, `<`), and
+`< (command)` input substitution.
 
 ```rust,no_run
 use neotales_exec_script::Runner;
@@ -58,17 +59,19 @@ builtins that work identically across Linux, macOS, and Windows:
 | `pwd` and `cwd` | Prints the current script working directory (supports `>`, `\|`, `$( ... )`). |
 | `pushd [DIR]` / `popd` | Pushes, swaps, or pops directories on an isolated per-subshell stack and prints it. |
 | `exit [CODE]` | Exits the current script or `( ... )` subshell with `CODE` (defaults to `EXIT_CODE`). |
+| `true` / `false` | Always available regardless of `PATH`; extra arguments are ignored. `true` exits 0 and `false` exits 1, both without output. |
 
-**Portable fallback utilities when missing from `PATH`.** If `echo`, `cat`, `print`, `printf`, or
-`which` is not found on the active script `PATH`, `neotales-exec-script` automatically runs a
-built-in portable implementation instead. Any matching executable present on `PATH` still takes
-precedence.
+**Portable fallback utilities when missing from `PATH`.** If `echo`, `cat`, `print`, `printf`,
+`which`, or `mkdir` is not found on the active script `PATH`, `neotales-exec-script`
+automatically runs a built-in portable implementation instead. Any matching executable present on
+`PATH` still takes precedence.
 
 - `echo` (`-n`, `-e`, `-E`, combined flags, `\c`, `\0NNN`, `\xHH`)
 - `print` (`-n`, `-r`, `--`)
 - `printf` (`FORMAT` repetition, widths and precisions including `*`, `%s`, `%b`, `%c`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`, `%f`, `%F`, `%e`, `%E`, `%g`, `%G`)
 - `cat` (files, `-`, `< file`, `< (cmd)`, pipes, `-n`, `-b`, `-s`, `-E`, `--`)
 - `which` (`-a`, `-s`, `--`, honours script `PATH` and `PATHEXT` on Windows)
+- `mkdir` and `mkdir -p` (one or more directories relative to the script working directory; no mode bits)
 
 ```rust
 use neotales_exec_script::Runner;
@@ -100,6 +103,36 @@ every completed command and line. `if`, `elseif`, and `else` conditions support:
 - Exact comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (`i128`, finite `f64`, or lexicographical string)
 - Logical combinators and grouping: `!`, `&&`, `||`, `( ... )`
 - Command and pipeline conditions (`0` = true)
+
+**Handle a bad exit code with `try` / `catch`.** A `try` body stops at the first statement whose
+final status is non-zero, then runs the first matching catch arm. Numbered arms match the listed
+exit codes; a bare `catch` handles any remaining bad code and must come last. The `try` statement's
+status is the catch body's status, and `EXIT_CODE` holds the bad code when the catch starts. Hard
+errors (a timeout, a wait failure, a bad `cd`) and `exit` are never caught.
+
+```rust
+use neotales_exec_script::Runner;
+
+let out = Runner::new()
+    .env("PATH", "")
+    .output(
+        r#"
+        try {
+            missing-cmd-xyz
+        } catch 127 {
+            echo "missing: $EXIT_CODE"
+        } catch 126 1 {
+            echo "failed: $EXIT_CODE"
+        } catch {
+            echo "other: $EXIT_CODE"
+        }
+        "#,
+    )
+    .unwrap();
+
+assert!(out.is_ok());
+assert_eq!(out.text().trim(), "missing: 127");
+```
 
 Enable `Runner::fail_fast(true)` to stop after the first failing top-level statement.
 

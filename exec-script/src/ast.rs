@@ -70,6 +70,8 @@ pub enum Node {
     },
     /// An `if` / `elseif` / `else` conditional block using `{ ... }`.
     If(IfExpr),
+    /// A `try { ... } catch ... { ... }` block that handles a bad exit code.
+    Try(TryExpr),
 }
 
 /// A conditional `if` / `elseif` / `else` statement with `{ ... }` blocks.
@@ -89,6 +91,26 @@ pub struct IfBranch {
     /// Condition tested before running `body`.
     pub condition: Condition,
     /// Statements run when `condition` evaluates to true.
+    pub body: Script,
+}
+
+/// A `try { ... } catch ... { ... }` block that handles a bad exit code.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TryExpr {
+    /// Statements run until the first one finishes with a non-zero status.
+    pub body: Script,
+    /// Catch arms, tried in order. The first match handles the failure.
+    pub catches: Vec<CatchArm>,
+    /// Redirections attached after the final `}`.
+    pub redirects: Vec<Redirect>,
+}
+
+/// One `catch [CODE ...] { ... }` arm in a [`TryExpr`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatchArm {
+    /// Exit codes this arm matches. Empty for a bare `catch`, which matches any non-zero status.
+    pub codes: Vec<i32>,
+    /// Statements run when this arm matches.
     pub body: Script,
 }
 

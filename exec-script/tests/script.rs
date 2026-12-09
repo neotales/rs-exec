@@ -1067,6 +1067,160 @@ fn fallback_builtins_work_when_path_is_empty() {
 }
 
 #[test]
+fn true_false_and_mkdir_builtins_work_when_path_is_empty() {
+    let dir = unique_temp_dir("vrun-true-false-mkdir");
+    fs::create_dir_all(&dir).expect("create dir");
+
+    let out = Runner::new()
+        .current_dir(&dir)
+        .env("PATH", "")
+        .output(
+            r#"
+            false || echo "or-ok"
+            true && echo "yes"
+            false ignored arguments || echo "false-args:$EXIT_CODE"
+            true ignored && echo "true-args"
+            mkdir missing/b || echo "no-parent:$EXIT_CODE"
+            mkdir -m 755 nope || echo "bad-flag:$EXIT_CODE"
+            mkdir -z also-nope || echo "bad-short-flag:$EXIT_CODE"
+            mkdir -p a/b
+            mkdir -p a/b && echo "second-ok"
+            mkdir -p m1 m2 && echo "multi-ok"
+            "#,
+        )
+        .expect("run builtins");
+
+    let created = dir.join("a/b").is_dir();
+    let missing_left = dir.join("missing").exists();
+    let nope_left = dir.join("nope").exists();
+    let also_nope_left = dir.join("also-nope").exists();
+    let multi = dir.join("m1").is_dir() && dir.join("m2").is_dir();
+
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert!(out.is_ok(), "stderr: {}", out.error_text());
+    assert_eq!(
+        out.lines(),
+        [
+            "or-ok",
+            "yes",
+            "false-args:1",
+            "true-args",
+            "no-parent:1",
+            "bad-flag:1",
+            "bad-short-flag:1",
+            "second-ok",
+            "multi-ok",
+        ]
+    );
+    assert!(created, "mkdir -p a/b should create a/b");
+    assert!(!missing_left, "mkdir missing/b must not create missing");
+    assert!(!nope_left, "mkdir -m must not create the target");
+    assert!(!also_nope_left, "mkdir -z must not create the target");
+    assert!(multi, "mkdir -p m1 m2 should create both");
+    assert!(out.error_text().contains("invalid option"));
+}
+
+#[test]
+fn try_catch_handles_bad_exit_codes_with_empty_path() {
+    let out = Runner::new()
+        .env("PATH", "")
+        .output(
+            r#"
+            try {
+                false
+                echo "skipped"
+            } catch {
+                echo "caught"
+            }
+            try {
+                false || echo "ok"
+            } catch {
+                echo "no"
+            }
+            try {
+                missing-cmd-xyz
+            } catch {
+                echo "code:$EXIT_CODE"
+            }
+            try {
+                true
+            } catch {
+                echo "no"
+            }
+            "#,
+        )
+        .expect("run try");
+
+    assert!(out.is_ok(), "stderr: {}", out.error_text());
+    assert_eq!(out.lines(), ["caught", "ok", "code:127"]);
+
+    let err = Script::parse("try { } catch { echo hi }").expect_err("empty try is a parse error");
+    assert!(matches!(err, Error::Parse { .. }));
+    let err = Script::parse("try { true } catch { }").expect_err("empty catch is a parse error");
+    assert!(matches!(err, Error::Parse { .. }));
+}
+
+#[test]
+fn try_catch_numbered_arms_select_by_exit_code() {
+    let out = Runner::new()
+        .env("PATH", "")
+        .output(
+            r#"
+            try {
+                missing-cmd-xyz
+            } catch 127 {
+                echo "missing"
+            } catch {
+                echo "other"
+            }
+            try {
+                missing-cmd-xyz
+            } catch 126 {
+                echo "no"
+            }
+            try {
+                missing-cmd-xyz
+            } catch 126 {
+                echo "no"
+            } catch {
+                echo "other"
+            }
+            "#,
+        )
+        .expect("run numbered try");
+
+    assert_eq!(out.code, 0, "stderr: {}", out.error_text());
+    assert_eq!(out.lines(), ["missing", "other"]);
+
+    let out = Runner::new()
+        .env("PATH", "")
+        .output(
+            r#"
+            try {
+                missing-cmd-xyz
+            } catch 126 {
+                echo "no"
+            }
+            "#,
+        )
+        .expect("run unmatched numbered try");
+
+    assert_eq!(out.code, 127);
+    assert!(out.lines().is_empty(), "stdout: {}", out.text());
+
+    for source in [
+        "try { true } catch 126 { echo a } catch { echo b } catch 1 { echo c }",
+        "try { true } catch 127 { echo a } catch 127 { echo b }",
+        "try { true } catch 0 { echo a }",
+        "try { true } catch nope { echo a }",
+    ] {
+        let err = Script::parse(source).expect_err("invalid catch configuration");
+        assert!(matches!(err, Error::Parse { .. }), "source: {source}");
+    }
+}
+
+#[test]
 fn external_executables_take_precedence_over_fallback_builtins() {
     use std::os::unix::fs::PermissionsExt;
 

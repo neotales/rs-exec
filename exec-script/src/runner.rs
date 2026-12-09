@@ -18,7 +18,7 @@ use neotales_gotmpl::Value;
 
 use crate::ast::{
     CommandExpr, CompareOp, Condition, IfExpr, List, ListOp, MAX_NESTING_DEPTH, Node, Pipeline,
-    Redirect, Script, TestOp, Word, WordPart,
+    Redirect, Script, TestOp, TryExpr, Word, WordPart,
 };
 use crate::builtins::{is_fallback_builtin, run_fallback};
 use crate::error::Error;
@@ -630,6 +630,74 @@ impl ExecState {
             Node::Command(expr) => self.run_command(expr),
             Node::Group { script, redirects } => self.run_group(script, redirects),
             Node::If(if_expr) => self.run_if(if_expr),
+            Node::Try(try_expr) => self.run_try(try_expr),
+        }
+    }
+
+    fn run_try(&mut self, try_expr: &TryExpr) -> Result<i32, Error> {
+        self.check_depth()?;
+
+        if try_expr.redirects.is_empty() {
+            self.depth += 1;
+            let result = self.run_try_bodies(try_expr);
+            self.depth -= 1;
+            return result;
+        }
+
+        let io = self.collect_block_redirects(&try_expr.redirects)?;
+        let capture_stdout = self.capture_stdout || !io.stdout_targets.is_empty();
+        let capture_stderr = self.capture_stderr || !io.stderr_targets.is_empty();
+        let mut sub = Self {
+            env: Rc::clone(&self.env),
+            cwd: self.cwd.clone(),
+            dir_stack: self.dir_stack.clone(),
+            old_cwd: self.old_cwd.clone(),
+            args: self.args.clone(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            capture_stdout,
+            capture_stderr,
+            max_output_bytes: self.max_output_bytes,
+            fail_fast: self.fail_fast,
+            stdin_bytes: io.stdin_data,
+            exited: None,
+            last_subst_code: Cell::new(None),
+            depth: self.depth + 1,
+        };
+        let code = sub.run_try_bodies(try_expr)?;
+        self.cwd = sub.cwd;
+        self.dir_stack = sub.dir_stack;
+        self.old_cwd = sub.old_cwd;
+        self.exited = sub.exited;
+        self.flush_block_outputs(
+            &io.stdout_targets,
+            &io.stderr_targets,
+            sub.stdout,
+            sub.stderr,
+        )?;
+        Ok(code)
+    }
+
+    /// Runs the `try` body, stopping at the first statement that fails, then the first matching
+    /// catch arm. A hard error (`Err`) or an explicit `exit` is never converted into a catch.
+    fn run_try_bodies(&mut self, try_expr: &TryExpr) -> Result<i32, Error> {
+        let saved_fail_fast = self.fail_fast;
+        self.fail_fast = true;
+        let body = self.run_script(&try_expr.body);
+        self.fail_fast = saved_fail_fast;
+        let body_code = body?;
+
+        if self.exited.is_some() || body_code == 0 {
+            return Ok(body_code);
+        }
+
+        let arm = try_expr
+            .catches
+            .iter()
+            .find(|arm| arm.codes.is_empty() || arm.codes.contains(&body_code));
+        match arm {
+            Some(arm) => self.run_script(&arm.body),
+            None => Ok(body_code),
         }
     }
 
@@ -1109,6 +1177,8 @@ impl ExecState {
             "pushd" => self.builtin_pushd(&expr.words[1..])?,
             "popd" => self.builtin_popd(&expr.words[1..])?,
             "exit" => (self.builtin_exit(&expr.words[1..])?, Vec::new()),
+            "true" => (0, Vec::new()),
+            "false" => (1, Vec::new()),
             _ => unreachable!("is_builtin checked"),
         };
 
@@ -1706,7 +1776,17 @@ fn unstartable_program_code(error: &neotales_exec::Error) -> Option<i32> {
 fn is_builtin(program: &str) -> bool {
     matches!(
         program,
-        "export" | "dotenv" | "unset" | "cd" | "pwd" | "cwd" | "pushd" | "popd" | "exit"
+        "export"
+            | "dotenv"
+            | "unset"
+            | "cd"
+            | "pwd"
+            | "cwd"
+            | "pushd"
+            | "popd"
+            | "exit"
+            | "true"
+            | "false"
     )
 }
 

@@ -28,7 +28,10 @@ impl FallbackOutput {
 
 /// Reports whether `program` has a built-in fallback implementation when missing from `PATH`.
 pub(crate) fn is_fallback_builtin(program: &str) -> bool {
-    matches!(program, "echo" | "cat" | "print" | "printf" | "which")
+    matches!(
+        program,
+        "echo" | "cat" | "print" | "printf" | "which" | "mkdir"
+    )
 }
 
 /// Runs the fallback implementation of `name`.
@@ -46,6 +49,7 @@ pub(crate) fn run_fallback(
         "printf" => fallback_printf(args),
         "cat" => fallback_cat(args, stdin, cwd, interactive_stdin),
         "which" => fallback_which(args, env, cwd),
+        "mkdir" => fallback_mkdir(args, cwd),
         _ => unreachable!("is_fallback_builtin checked"),
     }
 }
@@ -172,7 +176,7 @@ fn fallback_cat(
             let bytes = read_stdin_bytes(stdin, &mut cached_stdin, interactive_stdin);
             formatter.push(bytes, &mut stdout);
         } else {
-            let path = resolve_cat_path(cwd, operand);
+            let path = resolve_script_path(cwd, operand);
             match std::fs::read(&path) {
                 Ok(bytes) => formatter.push(&bytes, &mut stdout),
                 Err(err) => {
@@ -190,7 +194,7 @@ fn fallback_cat(
     }
 }
 
-fn resolve_cat_path(cwd: &Path, raw: &str) -> std::path::PathBuf {
+fn resolve_script_path(cwd: &Path, raw: &str) -> std::path::PathBuf {
     let path = Path::new(raw);
     if path.is_absolute() {
         path.to_path_buf()
@@ -383,6 +387,67 @@ fn fallback_which(args: &[String], env: &BTreeMap<String, String>, cwd: &Path) -
         code,
         stdout,
         stderr: Vec::new(),
+    }
+}
+
+fn fallback_mkdir(args: &[String], cwd: &Path) -> FallbackOutput {
+    let mut parents = false;
+    let mut index = 0;
+
+    while let Some(arg) = args.get(index) {
+        if arg == "--" {
+            index += 1;
+            break;
+        }
+        let Some(flags) = arg.strip_prefix('-') else {
+            break;
+        };
+        if flags.is_empty() {
+            break;
+        }
+        if flags != "p" {
+            return FallbackOutput {
+                code: 1,
+                stdout: Vec::new(),
+                stderr: format!("mkdir: invalid option -- '{flags}'\n").into_bytes(),
+            };
+        }
+        parents = true;
+        index += 1;
+    }
+
+    let operands = &args[index..];
+    if operands.is_empty() {
+        return FallbackOutput {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: b"mkdir: missing operand\n".to_vec(),
+        };
+    }
+
+    let mut stderr = Vec::new();
+    let mut code = 0;
+
+    for operand in operands {
+        let path = resolve_script_path(cwd, operand);
+        let result = if parents {
+            std::fs::create_dir_all(&path)
+        } else {
+            std::fs::create_dir(&path)
+        };
+        if let Err(err) = result {
+            let _ = writeln!(
+                stderr_string(&mut stderr),
+                "mkdir: cannot create directory '{operand}': {err}"
+            );
+            code = 1;
+        }
+    }
+
+    FallbackOutput {
+        code,
+        stdout: Vec::new(),
+        stderr,
     }
 }
 

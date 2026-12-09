@@ -1,8 +1,10 @@
 //! Recursive-descent parser for portable `.vrun` scripts.
 
+use std::collections::BTreeSet;
+
 use crate::ast::{
-    CommandExpr, CompareOp, Condition, IfBranch, IfExpr, List, ListOp, MAX_NESTING_DEPTH, Node,
-    Pipeline, Redirect, Script, TestOp, Word, WordPart,
+    CatchArm, CommandExpr, CompareOp, Condition, IfBranch, IfExpr, List, ListOp, MAX_NESTING_DEPTH,
+    Node, Pipeline, Redirect, Script, TestOp, TryExpr, Word, WordPart,
 };
 use crate::error::Error;
 use crate::lexer::{Token, TokenKind};
@@ -176,10 +178,12 @@ impl<'a> Parser<'a> {
             return self.parse_group();
         }
 
-        if let TokenKind::Word(word) = &token.kind
-            && word_as_keyword(word) == Some("if")
-        {
-            return self.parse_if();
+        if let TokenKind::Word(word) = &token.kind {
+            match word_as_keyword(word) {
+                Some("if") => return self.parse_if(),
+                Some("try") => return self.parse_try(),
+                _ => {}
+            }
         }
 
         let mut words = Vec::new();
@@ -296,6 +300,131 @@ impl<'a> Parser<'a> {
         let condition = self.parse_condition()?;
         let body = self.parse_brace_block(kw_line, kw_col)?;
         Ok(IfBranch { condition, body })
+    }
+
+    fn parse_try(&mut self) -> Result<Node, Error> {
+        let try_tok = self.advance().expect("checked try keyword");
+        self.enter_nesting(try_tok.line, try_tok.column)?;
+        let body = self.parse_brace_block(try_tok.line, try_tok.column)?;
+        if body.statements.is_empty() {
+            return Err(Error::Parse {
+                line: try_tok.line,
+                column: try_tok.column,
+                message: "empty try block".to_owned(),
+            });
+        }
+
+        let mut catches: Vec<CatchArm> = Vec::new();
+        let mut seen_codes: BTreeSet<i32> = BTreeSet::new();
+        let mut bare_seen = false;
+
+        loop {
+            self.skip_newlines();
+            let Some(next_tok) = self.peek() else {
+                break;
+            };
+            if !token_is_keyword(next_tok, "catch") {
+                break;
+            }
+            let catch_tok = self.advance().expect("checked catch keyword");
+            if bare_seen {
+                return Err(Error::Parse {
+                    line: catch_tok.line,
+                    column: catch_tok.column,
+                    message: "bare 'catch' must be last".to_owned(),
+                });
+            }
+
+            let arm = self.parse_catch_arm(catch_tok, &mut seen_codes)?;
+            if arm.codes.is_empty() {
+                bare_seen = true;
+            }
+            catches.push(arm);
+        }
+
+        if catches.is_empty() {
+            return Err(Error::Parse {
+                line: try_tok.line,
+                column: try_tok.column,
+                message: "expected 'catch' after try block".to_owned(),
+            });
+        }
+
+        self.leave_nesting();
+        let redirects = self.parse_trailing_redirects()?;
+        Ok(Node::Try(TryExpr {
+            body,
+            catches,
+            redirects,
+        }))
+    }
+
+    fn parse_catch_arm(
+        &mut self,
+        catch_tok: &Token,
+        seen_codes: &mut BTreeSet<i32>,
+    ) -> Result<CatchArm, Error> {
+        let mut codes = Vec::new();
+        loop {
+            let Some(tok) = self.peek() else {
+                return Err(Error::Parse {
+                    line: catch_tok.line,
+                    column: catch_tok.column,
+                    message: "expected '{' after 'catch'".to_owned(),
+                });
+            };
+            if matches!(tok.kind, TokenKind::LBrace | TokenKind::Newline) {
+                break;
+            }
+            let TokenKind::Word(word) = &tok.kind else {
+                return Err(Error::Parse {
+                    line: tok.line,
+                    column: tok.column,
+                    message: format!(
+                        "expected an exit code or '{{' after 'catch', found {}",
+                        describe_token(&tok.kind)
+                    ),
+                });
+            };
+            let Some(raw) = word_as_keyword(word) else {
+                return Err(Error::Parse {
+                    line: tok.line,
+                    column: tok.column,
+                    message: "expected an integer exit code after 'catch'".to_owned(),
+                });
+            };
+            let code = raw.parse::<i32>().map_err(|_| Error::Parse {
+                line: tok.line,
+                column: tok.column,
+                message: format!("invalid exit code '{raw}' after 'catch'"),
+            })?;
+            if code == 0 {
+                return Err(Error::Parse {
+                    line: tok.line,
+                    column: tok.column,
+                    message: "catch cannot match exit code 0".to_owned(),
+                });
+            }
+            if !seen_codes.insert(code) {
+                return Err(Error::Parse {
+                    line: tok.line,
+                    column: tok.column,
+                    message: format!("duplicate catch exit code {code}"),
+                });
+            }
+            codes.push(code);
+            self.advance();
+        }
+
+        let body = self.parse_brace_block(catch_tok.line, catch_tok.column)?;
+        if body.statements.is_empty() {
+            return Err(Error::Parse {
+                line: catch_tok.line,
+                column: catch_tok.column,
+                message: "empty catch block".to_owned(),
+            });
+        }
+        Ok(CatchArm { codes, body })
     }
 
     fn parse_brace_block(&mut self, kw_line: usize, kw_col: usize) -> Result<Script, Error> {
@@ -655,6 +784,10 @@ fn word_as_keyword(word: &Word) -> Option<&str> {
         [WordPart::Expandable(text)] => Some(text.as_str()),
         _ => None,
     }
+}
+
+fn token_is_keyword(token: &Token, keyword: &str) -> bool {
+    matches!(&token.kind, TokenKind::Word(word) if word_as_keyword(word) == Some(keyword))
 }
 
 fn token_compare_op(kind: &TokenKind) -> Option<CompareOp> {
