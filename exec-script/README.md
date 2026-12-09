@@ -72,7 +72,7 @@ automatically runs a built-in portable implementation instead. Any matching exec
 - `print` (`-n`, `-r`, `--`)
 - `printf` (`FORMAT` repetition, widths and precisions including `*`, `%s`, `%b`, `%c`, `%d`, `%i`, `%u`, `%o`, `%x`, `%X`, `%f`, `%F`, `%e`, `%E`, `%g`, `%G`)
 - `cat` (files, `-`, `< file`, `< (cmd)`, pipes, `-n`, `-b`, `-s`, `-E`, `--`)
-- `which` (`-a`, `-s`, `--`, honours script `PATH` and `PATHEXT` on Windows)
+- `which` (`-a`, `-s`, `--`, honours script `PATH` and `PATHEXT` on Windows; a miss for a name written to stderr as `which: no NAME in (PATH)` and exits 1, while `-s` stays quiet)
 - `mkdir` and `mkdir -p` (one or more directories relative to the script working directory; no mode bits)
 
 ```rust

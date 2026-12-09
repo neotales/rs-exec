@@ -1067,6 +1067,38 @@ fn fallback_builtins_work_when_path_is_empty() {
 }
 
 #[test]
+fn which_miss_names_the_program_unless_silent() {
+    let dir = unique_temp_dir("vrun-which-miss");
+    fs::create_dir_all(&dir).expect("create dir");
+
+    let miss = Runner::new()
+        .current_dir(&dir)
+        .env("PATH", "")
+        .output("which missing-which-name")
+        .expect("run which miss");
+
+    let silent = Runner::new()
+        .current_dir(&dir)
+        .env("PATH", "")
+        .output("which -s missing-which-name")
+        .expect("run which silent miss");
+
+    fs::remove_dir_all(&dir).expect("cleanup");
+
+    assert_eq!(miss.code, 1);
+    assert_eq!(miss.stdout, [] as [u8; 0]);
+    assert!(
+        miss.error_text()
+            .contains("which: no missing-which-name in ("),
+        "stderr: {}",
+        miss.error_text()
+    );
+
+    assert_eq!(silent.code, 1);
+    assert_eq!(silent.stderr, [] as [u8; 0]);
+}
+
+#[test]
 fn true_false_and_mkdir_builtins_work_when_path_is_empty() {
     let dir = unique_temp_dir("vrun-true-false-mkdir");
     fs::create_dir_all(&dir).expect("create dir");

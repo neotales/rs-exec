@@ -6,6 +6,7 @@ use std::io::Read as _;
 use std::path::Path;
 
 use crate::path::{resolve_all_in_env_path, resolve_in_env_path};
+use crate::runner::env_get;
 
 const MAX_PRINTF_WIDTH: usize = 65_536;
 
@@ -357,11 +358,13 @@ fn fallback_which(args: &[String], env: &BTreeMap<String, String>, cwd: &Path) -
         return FallbackOutput {
             code: 1,
             stdout: Vec::new(),
-            stderr: Vec::new(),
+            stderr: b"which: missing operand\n".to_vec(),
         };
     }
 
+    let search_path = env_get(env, "PATH").map_or("", String::as_str);
     let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let mut code = 0;
 
     for query in queries {
@@ -375,6 +378,12 @@ fn fallback_which(args: &[String], env: &BTreeMap<String, String>, cwd: &Path) -
 
         if matches.is_empty() {
             code = 1;
+            if !silent {
+                let _ = writeln!(
+                    stderr_string(&mut stderr),
+                    "which: no {query} in ({search_path})"
+                );
+            }
         } else if !silent {
             for path in matches {
                 stdout.extend_from_slice(path.to_string_lossy().as_bytes());
@@ -386,7 +395,7 @@ fn fallback_which(args: &[String], env: &BTreeMap<String, String>, cwd: &Path) -
     FallbackOutput {
         code,
         stdout,
-        stderr: Vec::new(),
+        stderr,
     }
 }
 
@@ -1100,6 +1109,29 @@ mod tests {
         assert_eq!(invalid.code, 1);
         assert_eq!(invalid.stdout, b"0");
         assert_ne!(invalid.stderr, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn which_reports_a_miss_unless_silent() {
+        let env = BTreeMap::new();
+
+        let miss = fallback_which(&s(&["missing-which-name"]), &env, Path::new("."));
+        assert_eq!(miss.code, 1);
+        assert_eq!(miss.stdout, [] as [u8; 0]);
+        assert!(
+            String::from_utf8_lossy(&miss.stderr).contains("which: no missing-which-name in ("),
+            "stderr: {}",
+            String::from_utf8_lossy(&miss.stderr)
+        );
+
+        let silent = fallback_which(&s(&["-s", "missing-which-name"]), &env, Path::new("."));
+        assert_eq!(silent.code, 1);
+        assert_eq!(silent.stdout, [] as [u8; 0]);
+        assert_eq!(silent.stderr, [] as [u8; 0]);
+
+        let missing_operand = fallback_which(&[], &env, Path::new("."));
+        assert_eq!(missing_operand.code, 1);
+        assert_eq!(missing_operand.stderr, b"which: missing operand\n");
     }
 
     #[test]
