@@ -1,8 +1,8 @@
 //! The error type shared by commands, pipelines, and executable lookups.
 
-use std::ffi::OsStr;
 use std::fmt;
 use std::io;
+use std::process::ExitStatus;
 use std::time::Duration;
 
 /// Which standard stream exceeded a configured output limit.
@@ -24,11 +24,19 @@ impl fmt::Display for OutputStream {
 }
 
 /// A command or a lookup that could not start, could not finish, or exited non-zero.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
     /// The command text had no program name in it.
     EmptyCommand,
+    /// The command text contains invalid quoting.
+    Parse(neotales_args::SplitError),
+    /// A program, argument, environment entry, or directory is invalid.
+    InvalidInput {
+        /// The input field, without its contents.
+        field: &'static str,
+    },
+    /// Raw spawn would drop a file that may still be needed by the child.
+    OwnedTempFile,
     /// The program could not be started.
     Spawn {
         /// The program that was not started.
@@ -47,6 +55,8 @@ pub enum Error {
     Terminated {
         /// The program that was killed.
         program: std::ffi::OsString,
+        /// The original native exit status, including the Unix signal.
+        status: ExitStatus,
     },
     /// The program exited with a non-zero code.
     ///
@@ -65,6 +75,8 @@ pub enum Error {
         /// The name that was looked up.
         name: String,
     },
+    /// Executable lookup failed for a reason other than a missing executable.
+    Lookup(crate::ResolveError),
     /// A captured stream exceeded the configured byte limit under
     /// [`crate::OutputLimitPolicy::Abort`].
     OutputTooLarge {
@@ -82,56 +94,78 @@ pub enum Error {
         /// The timeout duration that elapsed.
         duration: Duration,
     },
+    /// A worker could not read a piped stream or panicked.
+    Capture {
+        /// The program whose stream could not be drained.
+        program: std::ffi::OsString,
+        /// The stream being drained.
+        stream: OutputStream,
+        /// The I/O failure, or a generic error if the worker panicked.
+        source: io::Error,
+    },
+    /// One or more processes or pipe readers did not stop within the cleanup grace period.
+    CleanupIncomplete {
+        /// The original failure that initiated cleanup.
+        cause: Box<Error>,
+    },
+    /// Removing an owned temporary file or its private directory failed.
+    TempCleanup {
+        /// What the filesystem reported.
+        source: io::Error,
+    },
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Error({self})")
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyCommand => formatter.write_str("the command text has no program"),
-            Self::Spawn { program, source } => {
-                write!(formatter, "failed to start {}: {source}", display(program))
+            Self::Parse(source) => write!(formatter, "{source}"),
+            Self::InvalidInput { field } => write!(formatter, "invalid process {field}"),
+            Self::OwnedTempFile => {
+                formatter.write_str("raw spawn requires persisting the owned temporary file")
             }
-            Self::Wait { program, source } => {
+            Self::Spawn { source, .. } => {
+                write!(formatter, "failed to start process ({:?})", source.kind())
+            }
+            Self::Wait { source, .. } => {
                 write!(
                     formatter,
-                    "failed to wait for {}: {source}",
-                    display(program)
+                    "failed to wait for process ({:?})",
+                    source.kind()
                 )
             }
-            Self::Terminated { program } => {
-                write!(formatter, "{} was terminated by a signal", display(program))
-            }
-            Self::Failed {
-                program,
-                code,
-                stderr,
-            } => {
-                let stderr = stderr.trim();
-                if stderr.is_empty() {
-                    write!(formatter, "{} failed with code {code}", display(program))
-                } else {
-                    write!(
-                        formatter,
-                        "{} failed with code {code}: {stderr}",
-                        display(program)
-                    )
-                }
-            }
-            Self::NotFound { name } => write!(formatter, "executable not found: {name}"),
-            Self::OutputTooLarge {
-                program,
-                stream,
-                limit,
-            } => write!(
-                formatter,
-                "{} {stream} exceeded the {limit}-byte limit",
-                display(program)
-            ),
-            Self::TimedOut { program, duration } => {
+            Self::Terminated { status, .. } => {
                 write!(
                     formatter,
-                    "{} timed out after {duration:?}",
-                    display(program)
+                    "process terminated without an exit code ({status})"
+                )
+            }
+            Self::Failed { code, .. } => write!(formatter, "process failed with code {code}"),
+            Self::NotFound { .. } => formatter.write_str("executable not found"),
+            Self::Lookup(source) => write!(formatter, "{source}"),
+            Self::OutputTooLarge { stream, limit, .. } => {
+                write!(formatter, "{stream} exceeded the {limit}-byte limit")
+            }
+            Self::TimedOut { duration, .. } => {
+                write!(formatter, "process timed out after {duration:?}")
+            }
+            Self::Capture { stream, source, .. } => {
+                write!(formatter, "failed to drain {stream} ({:?})", source.kind())
+            }
+            Self::CleanupIncomplete { cause } => {
+                write!(formatter, "{cause}; cleanup did not finish")
+            }
+            Self::TempCleanup { source } => {
+                write!(
+                    formatter,
+                    "failed to remove temporary script ({:?})",
+                    source.kind()
                 )
             }
         }
@@ -141,12 +175,14 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Spawn { source, .. } | Self::Wait { source, .. } => Some(source),
+            Self::Spawn { source, .. }
+            | Self::Wait { source, .. }
+            | Self::Capture { source, .. }
+            | Self::TempCleanup { source } => Some(source),
+            Self::Parse(source) => Some(source),
+            Self::Lookup(source) => Some(source),
+            Self::CleanupIncomplete { cause } => Some(cause.as_ref()),
             _ => None,
         }
     }
-}
-
-fn display(program: &OsStr) -> String {
-    program.to_string_lossy().into_owned()
 }

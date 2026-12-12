@@ -1,5 +1,6 @@
 //! Shared construction for the runtime modules.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{DirBuilder, OpenOptions};
@@ -9,9 +10,26 @@ use std::path::{Path, PathBuf};
 use neotales_exec::{Command, find};
 
 /// Resolves `name` through the registry, falling back to the bare name.
-pub(crate) fn command(name: &str, args: Vec<OsString>) -> Command {
+pub(crate) fn command(name: &str, args: impl IntoIterator<Item = OsString>) -> Command {
     let program = find(name, None).unwrap_or_else(|_| PathBuf::from(name));
-    Command::new(program).args(args)
+    Command::new_owned(program.into_os_string()).args_owned(args)
+}
+
+/// Disambiguates relative script filenames from interpreter options.
+pub(crate) fn file_path(path: &str) -> Cow<'_, str> {
+    if path.starts_with('-') {
+        Cow::Owned(format!(".{}{path}", std::path::MAIN_SEPARATOR))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+pub(crate) fn native_file_path(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str().as_encoded_bytes().first() == Some(&b'-') {
+        Cow::Owned(Path::new(".").join(path))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 /// Applies the file-versus-inline rule: one line ending in a known extension is a file.
@@ -31,21 +49,50 @@ pub(crate) fn script_file<'a>(text: &'a str, extensions: &[&str]) -> Option<&'a 
     }
 }
 
-/// Writes a fresh private script file and leaves it on disk.
+/// Writes a fresh private script file and owns it until transferred to a command.
 ///
 /// On Windows privacy relies on the per-user `LocalAppData` directory and reparse-point refusal,
 /// not a custom ACL.
-pub(crate) fn temp_file(script: &str, extension: &str) -> io::Result<PathBuf> {
-    let directory = private_directory()?;
-    let result = write_script_with(&directory, extension, |file| {
-        file.write_all(script.as_bytes())
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_dir(&directory);
-    }
-    result
+pub(crate) fn temp_file(script: &str, extension: &str) -> io::Result<PrivateScript> {
+    let private = PrivateScript {
+        path: None,
+        directory: private_directory()?,
+    };
+    write_script_with(private, extension, |file| file.write_all(script.as_bytes()))
 }
 
+/// Owns both paths from creation until ownership passes to the command.
+pub(crate) struct PrivateScript {
+    path: Option<PathBuf>,
+    directory: PathBuf,
+}
+
+impl PrivateScript {
+    pub(crate) fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("private script already transferred")
+    }
+
+    pub(crate) fn attach(mut self, command: Command) -> Command {
+        let path = self
+            .path
+            .take()
+            .expect("private script already transferred");
+        command.with_owned_temp_file(path, std::mem::take(&mut self.directory))
+    }
+}
+
+impl Drop for PrivateScript {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        if !self.directory.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir(&self.directory);
+        }
+    }
+}
 fn random_name() -> io::Result<String> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
@@ -63,8 +110,7 @@ fn private_directory() -> io::Result<PathBuf> {
         match create_directory(&path) {
             Ok(()) => {
                 #[cfg(unix)]
-                let verified = std::fs::File::open(&path)
-                    .and_then(|file| file.metadata())
+                let verified = std::fs::symlink_metadata(&path)
                     .and_then(|metadata| verify_unix_directory(&metadata, true));
                 #[cfg(windows)]
                 let verified = refuse_reparse_points(&path);
@@ -94,6 +140,7 @@ fn create_directory(path: &Path) -> io::Result<()> {
     DirBuilder::new().create(path)
 }
 
+#[cfg(unix)]
 fn environment_directory(key: &str) -> io::Result<PathBuf> {
     let path = std::env::var_os(key)
         .filter(|value| !value.is_empty())
@@ -108,7 +155,7 @@ fn verify_unix_directory(metadata: &std::fs::Metadata, private: bool) -> io::Res
     use std::os::unix::fs::MetadataExt;
     let mode = metadata.mode() & 0o7777;
     if !metadata.is_dir()
-        || metadata.uid() != rustix::process::getuid().as_raw()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || if private {
             mode != 0o700
         } else {
@@ -174,7 +221,7 @@ fn verify_ancestor(metadata: &std::fs::Metadata) -> io::Result<()> {
         || !trusted_ancestor(
             metadata.uid(),
             metadata.mode(),
-            rustix::process::getuid().as_raw(),
+            rustix::process::geteuid().as_raw(),
         )
     {
         return Err(io::Error::other("home directory has an untrusted ancestor"));
@@ -184,7 +231,19 @@ fn verify_ancestor(metadata: &std::fs::Metadata) -> io::Result<()> {
 
 #[cfg(windows)]
 fn private_base() -> io::Result<PathBuf> {
-    let local = environment_directory("LOCALAPPDATA")?;
+    use std::path::{Component, Prefix};
+
+    let local = dirs::data_local_dir()
+        .ok_or_else(|| io::Error::other("local application known folder is unavailable"))?;
+    if !local.is_absolute()
+        || !matches!(local.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || local.components().any(|part| part == Component::ParentDir)
+    {
+        return Err(io::Error::other(
+            "local application known folder is invalid",
+        ));
+    }
     refuse_reparse_points(&local)?;
     let base = local.join("neotales-run-script");
     match create_directory(&base) {
@@ -214,11 +273,13 @@ fn refuse_reparse_points(path: &Path) -> io::Result<()> {
 }
 
 fn write_script_with(
-    directory: &Path,
+    mut private: PrivateScript,
     extension: &str,
     write_body: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
-) -> io::Result<PathBuf> {
-    let path = directory.join(format!("run-{}.{extension}", random_name()?));
+) -> io::Result<PrivateScript> {
+    let path = private
+        .directory
+        .join(format!("run-{}.{extension}", random_name()?));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -227,13 +288,10 @@ fn write_script_with(
         options.mode(0o600);
     }
     let mut file = options.open(&path)?;
-    let result = write_body(&mut file).and_then(|()| file.flush());
-    drop(file);
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&path);
-        return Err(error);
-    }
-    Ok(path)
+    private.path = Some(path);
+    write_body(&mut file)?;
+    file.flush()?;
+    Ok(private)
 }
 
 #[cfg(test)]
@@ -242,19 +300,18 @@ mod tests {
 
     #[test]
     fn a_write_failure_leaves_no_file_behind() {
+        // I/O failure after create_new is not reachable through public constructors on demand.
         let directory = private_directory().expect("create directory");
-        let result = write_script_with(&directory, "go", |file| {
+        let private = PrivateScript {
+            path: None,
+            directory: directory.clone(),
+        };
+        let result = write_script_with(private, "go", |file| {
             file.write_all(b"partial")?;
             Err(io::Error::other("the disk is full"))
         });
         assert!(result.is_err());
-        assert_eq!(
-            std::fs::read_dir(&directory)
-                .expect("read directory")
-                .count(),
-            0
-        );
-        std::fs::remove_dir(&directory).expect("remove directory");
+        assert!(!directory.exists());
     }
 
     #[cfg(unix)]

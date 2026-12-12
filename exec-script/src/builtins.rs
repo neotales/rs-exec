@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
+use std::time::Duration;
 
+use crate::Error;
 use crate::path::{resolve_all_in_env_path, resolve_in_env_path};
-use crate::runner::env_get;
+use crate::transport::{INTERMEDIATE_LIMIT, Limits, Routes};
 
 const MAX_PRINTF_WIDTH: usize = 65_536;
 
@@ -31,7 +33,17 @@ impl FallbackOutput {
 pub(crate) fn is_fallback_builtin(program: &str) -> bool {
     matches!(
         program,
-        "echo" | "cat" | "print" | "printf" | "which" | "mkdir"
+        "echo"
+            | "cat"
+            | "print"
+            | "printf"
+            | "which"
+            | "mkdir"
+            | "sleep"
+            | "rm"
+            | "cp"
+            | "mv"
+            | "touch"
     )
 }
 
@@ -39,20 +51,210 @@ pub(crate) fn is_fallback_builtin(program: &str) -> bool {
 pub(crate) fn run_fallback(
     name: &str,
     args: &[String],
-    stdin: Option<&[u8]>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
-    interactive_stdin: bool,
-) -> FallbackOutput {
-    match name {
+    io: &Routes,
+    limits: &Limits,
+) -> Result<i32, Error> {
+    limits.check()?;
+    if name == "sleep" {
+        return match fallback_sleep_deadline(args, limits) {
+            Err(Error::Builtin { .. }) => {
+                io.err.write(b"sleep: invalid duration or option\n")?;
+                Ok(1)
+            }
+            result => result,
+        };
+    }
+    if name == "cat" {
+        return fallback_cat_stream(args, cwd, io, limits);
+    }
+    if name == "rm" || name == "cp" {
+        let result = if name == "rm" {
+            walk_rm(args, cwd, limits)
+        } else {
+            walk_cp(args, cwd, limits)
+        };
+        return match result {
+            Ok(()) => Ok(0),
+            Err(Error::Timeout | Error::IntermediateLimit) => result.map(|()| 0),
+            Err(_) => {
+                io.err
+                    .write(format!("{name}: operation failed\n").as_bytes())?;
+                Ok(1)
+            }
+        };
+    }
+    if name == "printf" {
+        return printf_stream(args, io, limits);
+    }
+    let out = match name {
         "echo" => fallback_echo(args),
         "print" => fallback_print(args),
-        "printf" => fallback_printf(args),
-        "cat" => fallback_cat(args, stdin, cwd, interactive_stdin),
+        "printf" | "cat" | "sleep" | "rm" | "cp" => unreachable!(),
         "which" => fallback_which(args, env, cwd),
         "mkdir" => fallback_mkdir(args, cwd),
+        "mv" => fallback_mv(args, cwd),
+        "touch" => fallback_touch(args, cwd),
         _ => unreachable!("is_fallback_builtin checked"),
+    };
+    io.out.write(&out.stdout)?;
+    io.err.write(&out.stderr)?;
+    Ok(out.code)
+}
+
+fn fallback_sleep_deadline(args: &[String], limits: &Limits) -> Result<i32, Error> {
+    let args = if args.first().is_some_and(|arg| arg == "--") {
+        &args[1..]
+    } else {
+        args
+    };
+    if args.len() != 1 {
+        return Err(Error::Builtin {
+            name: "sleep".into(),
+            message: "expected one duration".into(),
+        });
     }
+    let raw = &args[0];
+    let d = if let Some(n) = raw.strip_suffix("ms") {
+        Duration::from_millis(
+            n.parse::<u64>()
+                .ok()
+                .filter(|_| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| Error::Builtin {
+                    name: "sleep".into(),
+                    message: "invalid duration".into(),
+                })?,
+        )
+    } else {
+        let s = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|_| raw.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            .ok_or_else(|| Error::Builtin {
+                name: "sleep".into(),
+                message: "invalid duration".into(),
+            })?;
+        if !s.is_finite() || s < 0.0 {
+            return Err(Error::Builtin {
+                name: "sleep".into(),
+                message: "invalid duration".into(),
+            });
+        }
+        Duration::try_from_secs_f64(s).map_err(|_| Error::Builtin {
+            name: "sleep".into(),
+            message: "invalid duration".into(),
+        })?
+    };
+    let started = std::time::Instant::now();
+    loop {
+        limits.check()?;
+        let left = d.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(0);
+        }
+        std::thread::sleep(
+            left.min(limits.remaining()?.unwrap_or(left))
+                .min(Duration::from_millis(20)),
+        );
+    }
+}
+
+fn fallback_cat_stream(
+    args: &[String],
+    cwd: &Path,
+    io: &Routes,
+    limits: &Limits,
+) -> Result<i32, Error> {
+    let mut opts = CatOptions::default();
+    let mut operands = Vec::new();
+    let mut parsing = true;
+    for a in args {
+        if parsing && a == "--" {
+            parsing = false;
+            continue;
+        }
+        if parsing && a == "-" {
+            operands.push("-");
+            continue;
+        }
+        if parsing && a.starts_with('-') && a != "-" {
+            if opts.apply_flags(&a[1..]).is_some() {
+                io.err.write(b"cat: invalid option\n")?;
+                return Ok(1);
+            }
+            continue;
+        }
+        parsing = false;
+        operands.push(a.as_str());
+    }
+    let mut reader = Some(io.input.reader(limits)?);
+    let mut consumed = false;
+    let mut formatter = CatFormatter::new(opts);
+    let mut code = 0;
+    let inputs: Vec<Option<std::path::PathBuf>> = if operands.is_empty() {
+        vec![None]
+    } else {
+        operands
+            .iter()
+            .map(|s| {
+                if *s == "-" {
+                    None
+                } else {
+                    Some(resolve_script_path(cwd, s))
+                }
+            })
+            .collect()
+    };
+    for path in inputs {
+        limits.check()?;
+        if path.is_none() && consumed {
+            continue;
+        }
+        if path.is_none() {
+            consumed = true;
+        }
+        let mut source: Box<dyn std::io::Read> = if let Some(p) = path {
+            if let Ok(f) = std::fs::File::open(p) {
+                Box::new(f)
+            } else {
+                code = 1;
+                io.err.write(b"cat: could not open input\n")?;
+                continue;
+            }
+        } else {
+            reader.take().expect("stdin consumed once")
+        };
+        let mut buf = [0u8; 8192];
+        let mut pending = Vec::new();
+        loop {
+            limits.check()?;
+            let n = source.read(&mut buf).map_err(crate::transport::io_error)?;
+            if n == 0 {
+                break;
+            }
+            if !opts.needs_line_formatting() {
+                io.out.write(&buf[..n])?;
+                continue;
+            }
+            pending.extend_from_slice(&buf[..n]);
+            if pending.len() > INTERMEDIATE_LIMIT {
+                return Err(Error::IntermediateLimit);
+            }
+            while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                let line = pending.drain(..=end).collect::<Vec<_>>();
+                let mut out = Vec::new();
+                formatter.push(&line, &mut out);
+                io.out.write(&out)?;
+            }
+        }
+        if !pending.is_empty() {
+            let mut out = Vec::new();
+            formatter.push(&pending, &mut out);
+            io.out.write(&out)?;
+        }
+    }
+    Ok(code)
 }
 
 fn fallback_echo(args: &[String]) -> FallbackOutput {
@@ -120,81 +322,6 @@ fn fallback_print(args: &[String]) -> FallbackOutput {
     FallbackOutput::ok(stdout)
 }
 
-fn fallback_cat(
-    args: &[String],
-    stdin: Option<&[u8]>,
-    cwd: &Path,
-    interactive_stdin: bool,
-) -> FallbackOutput {
-    let mut opts = CatOptions::default();
-    let mut operands: Vec<&str> = Vec::new();
-    let mut parsing_opts = true;
-
-    for arg in args {
-        if parsing_opts && arg == "--" {
-            parsing_opts = false;
-            continue;
-        }
-        if parsing_opts && arg == "-" {
-            operands.push("-");
-            continue;
-        }
-        if parsing_opts
-            && let Some(flags) = arg.strip_prefix('-')
-            && !flags.is_empty()
-        {
-            if let Some(unknown) = opts.apply_flags(flags) {
-                return FallbackOutput {
-                    code: 1,
-                    stdout: Vec::new(),
-                    stderr: format!("cat: invalid option -- '{unknown}'\n").into_bytes(),
-                };
-            }
-            continue;
-        }
-        parsing_opts = false;
-        operands.push(arg.as_str());
-    }
-
-    let mut cached_stdin: Option<Vec<u8>> = None;
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let mut code = 0;
-    let mut formatter = CatFormatter::new(opts);
-
-    if operands.is_empty() {
-        let bytes = read_stdin_bytes(stdin, &mut cached_stdin, interactive_stdin);
-        formatter.push(bytes, &mut stdout);
-        return FallbackOutput {
-            code,
-            stdout,
-            stderr,
-        };
-    }
-
-    for operand in operands {
-        if operand == "-" {
-            let bytes = read_stdin_bytes(stdin, &mut cached_stdin, interactive_stdin);
-            formatter.push(bytes, &mut stdout);
-        } else {
-            let path = resolve_script_path(cwd, operand);
-            match std::fs::read(&path) {
-                Ok(bytes) => formatter.push(&bytes, &mut stdout),
-                Err(err) => {
-                    let _ = writeln!(stderr_string(&mut stderr), "cat: {operand}: {err}");
-                    code = 1;
-                }
-            }
-        }
-    }
-
-    FallbackOutput {
-        code,
-        stdout,
-        stderr,
-    }
-}
-
 fn resolve_script_path(cwd: &Path, raw: &str) -> std::path::PathBuf {
     let path = Path::new(raw);
     if path.is_absolute() {
@@ -202,24 +329,6 @@ fn resolve_script_path(cwd: &Path, raw: &str) -> std::path::PathBuf {
     } else {
         cwd.join(path)
     }
-}
-
-fn read_stdin_bytes<'a>(
-    stdin: Option<&'a [u8]>,
-    cached: &'a mut Option<Vec<u8>>,
-    interactive_stdin: bool,
-) -> &'a [u8] {
-    if let Some(bytes) = stdin {
-        return bytes;
-    }
-    if cached.is_none() {
-        let mut buf = Vec::new();
-        if interactive_stdin {
-            let _ = std::io::stdin().read_to_end(&mut buf);
-        }
-        *cached = Some(buf);
-    }
-    cached.as_deref().unwrap_or(&[])
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -340,7 +449,7 @@ fn fallback_which(args: &[String], env: &BTreeMap<String, String>, cwd: &Path) -
             return FallbackOutput {
                 code: 1,
                 stdout: Vec::new(),
-                stderr: format!("which: invalid option: {arg}\n").into_bytes(),
+                stderr: b"which: invalid option\n".to_vec(),
             };
         }
         for ch in flags.chars() {
@@ -362,7 +471,6 @@ fn fallback_which(args: &[String], env: &BTreeMap<String, String>, cwd: &Path) -
         };
     }
 
-    let search_path = env_get(env, "PATH").map_or("", String::as_str);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut code = 0;
@@ -379,10 +487,7 @@ fn fallback_which(args: &[String], env: &BTreeMap<String, String>, cwd: &Path) -
         if matches.is_empty() {
             code = 1;
             if !silent {
-                let _ = writeln!(
-                    stderr_string(&mut stderr),
-                    "which: no {query} in ({search_path})"
-                );
+                let _ = writeln!(stderr_string(&mut stderr), "which: command not found");
             }
         } else if !silent {
             for path in matches {
@@ -418,7 +523,7 @@ fn fallback_mkdir(args: &[String], cwd: &Path) -> FallbackOutput {
             return FallbackOutput {
                 code: 1,
                 stdout: Vec::new(),
-                stderr: format!("mkdir: invalid option -- '{flags}'\n").into_bytes(),
+                stderr: b"mkdir: invalid option\n".to_vec(),
             };
         }
         parents = true;
@@ -444,11 +549,8 @@ fn fallback_mkdir(args: &[String], cwd: &Path) -> FallbackOutput {
         } else {
             std::fs::create_dir(&path)
         };
-        if let Err(err) = result {
-            let _ = writeln!(
-                stderr_string(&mut stderr),
-                "mkdir: cannot create directory '{operand}': {err}"
-            );
+        if result.is_err() {
+            let _ = writeln!(stderr_string(&mut stderr), "mkdir: operation failed");
             code = 1;
         }
     }
@@ -460,41 +562,317 @@ fn fallback_mkdir(args: &[String], cwd: &Path) -> FallbackOutput {
     }
 }
 
-fn fallback_printf(args: &[String]) -> FallbackOutput {
-    let Some(format) = args.first() else {
-        return FallbackOutput {
-            code: 1,
-            stdout: Vec::new(),
-            stderr: b"printf: missing format operand\n".to_vec(),
+fn utility_error(name: &str, message: &str) -> FallbackOutput {
+    FallbackOutput {
+        code: 1,
+        stdout: Vec::new(),
+        stderr: format!("{name}: {message}\n").into_bytes(),
+    }
+}
+
+const MAX_WALK_VISITS: usize = 100_000;
+
+fn walk_error() -> Error {
+    crate::transport::io_error(std::io::Error::other("filesystem operation failed"))
+}
+
+// Reject symlinks in every existing component, not just in the final entry.
+fn check_components(path: &Path, allow_final_link: bool, limits: &Limits) -> Result<(), Error> {
+    let mut current = std::path::PathBuf::new();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        limits.check()?;
+        current.push(component.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&current)
+            && is_link(&meta)
+            && !(allow_final_link && components.peek().is_none())
+        {
+            return Err(walk_error());
+        }
+    }
+    Ok(())
+}
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // FILE_ATTRIBUTE_REPARSE_POINT also covers junctions.
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn walk_args<'a>(args: &'a [String], flags: &str) -> Result<(Vec<&'a str>, bool, bool), Error> {
+    let mut paths = Vec::new();
+    let mut recursive = false;
+    let mut force = false;
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg != "-" {
+            for c in arg[1..].chars() {
+                if !flags.contains(c) {
+                    return Err(walk_error());
+                }
+                match c {
+                    'r' | 'R' => recursive = true,
+                    'f' => force = true,
+                    _ => {}
+                }
+            }
+        } else {
+            paths.push(arg.as_str());
+        }
+    }
+    Ok((paths, recursive, force))
+}
+
+fn walk_rm(args: &[String], cwd: &Path, limits: &Limits) -> Result<(), Error> {
+    let (paths, recursive, force) = walk_args(args, "rRf")?;
+    if paths.is_empty() {
+        return if force { Ok(()) } else { Err(walk_error()) };
+    }
+    let mut visits = 0usize;
+    for raw in paths {
+        let path = resolve_script_path(cwd, raw);
+        check_components(&path, true, limits)?;
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(walk_error()),
         };
+        if !is_link(&metadata) {
+            let canonical = std::fs::canonicalize(&path).map_err(|_| walk_error())?;
+            if canonical.parent().is_none() {
+                return Err(walk_error());
+            }
+        }
+        let mut stack = vec![(path, false)];
+        while let Some((p, post)) = stack.pop() {
+            limits.check()?;
+            visits += 1;
+            if visits > MAX_WALK_VISITS {
+                return Err(Error::IntermediateLimit);
+            }
+            if post {
+                std::fs::remove_dir(p).map_err(|_| walk_error())?;
+                continue;
+            }
+            let m = std::fs::symlink_metadata(&p).map_err(|_| walk_error())?;
+            if is_link(&m) {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt as _;
+                    if m.file_attributes() & 0x10 != 0 {
+                        std::fs::remove_dir(p).map_err(|_| walk_error())?;
+                        continue;
+                    }
+                }
+                std::fs::remove_file(p).map_err(|_| walk_error())?;
+            } else if m.is_dir() {
+                if !recursive {
+                    return Err(walk_error());
+                }
+                stack.push((p.clone(), true));
+                for entry in std::fs::read_dir(p).map_err(|_| walk_error())? {
+                    limits.check()?;
+                    if stack.len() >= MAX_WALK_VISITS.saturating_sub(visits) {
+                        return Err(Error::IntermediateLimit);
+                    }
+                    stack.push((entry.map_err(|_| walk_error())?.path(), false));
+                }
+            } else {
+                std::fs::remove_file(p).map_err(|_| walk_error())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk_cp(args: &[String], cwd: &Path, limits: &Limits) -> Result<(), Error> {
+    let (paths, recursive, _) = walk_args(args, "rR")?;
+    if paths.len() != 2 {
+        return Err(walk_error());
+    }
+    let src = resolve_script_path(cwd, paths[0]);
+    let mut dst = resolve_script_path(cwd, paths[1]);
+    check_components(&src, false, limits)?;
+    check_components(&dst, false, limits)?;
+    if dst.is_dir() {
+        dst.push(src.file_name().ok_or_else(walk_error)?);
+    }
+    check_components(&dst, false, limits)?;
+    let source = std::fs::canonicalize(&src).map_err(|_| walk_error())?;
+    let parent = dst.parent().ok_or_else(walk_error)?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|_| walk_error())?;
+    let target = canonical_parent.join(dst.file_name().ok_or_else(walk_error)?);
+    if target == source || target.starts_with(&source) {
+        return Err(walk_error());
+    }
+    let mut stack = vec![(src, dst)];
+    let mut visits = 0usize;
+    while let Some((src, dst)) = stack.pop() {
+        limits.check()?;
+        visits += 1;
+        if visits > MAX_WALK_VISITS {
+            return Err(Error::IntermediateLimit);
+        }
+        let meta = std::fs::symlink_metadata(&src).map_err(|_| walk_error())?;
+        if is_link(&meta) {
+            return Err(walk_error());
+        }
+        check_components(&dst, false, limits)?;
+        if meta.is_dir() {
+            if !recursive {
+                return Err(walk_error());
+            }
+            match std::fs::create_dir(&dst) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dst.is_dir() => {}
+                Err(_) => return Err(walk_error()),
+            }
+            for entry in std::fs::read_dir(&src).map_err(|_| walk_error())? {
+                limits.check()?;
+                if stack.len() >= MAX_WALK_VISITS.saturating_sub(visits) {
+                    return Err(Error::IntermediateLimit);
+                }
+                let entry = entry.map_err(|_| walk_error())?;
+                stack.push((entry.path(), dst.join(entry.file_name())));
+            }
+        } else if meta.is_file() {
+            if let Ok(existing) = std::fs::metadata(&dst) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if existing.dev() == meta.dev() && existing.ino() == meta.ino() {
+                        return Err(walk_error());
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let _ = existing;
+                    if same_file::is_same_file(&src, &dst).map_err(|_| walk_error())? {
+                        return Err(walk_error());
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
+                let _ = existing;
+            }
+            let mut input = std::fs::File::open(&src).map_err(|_| walk_error())?;
+            let mut output = std::fs::File::create(&dst).map_err(|_| walk_error())?;
+            let mut buf = [0u8; 8192];
+            loop {
+                limits.check()?;
+                let n = input.read(&mut buf).map_err(|_| walk_error())?;
+                if n == 0 {
+                    break;
+                }
+                output.write_all(&buf[..n]).map_err(|_| walk_error())?;
+            }
+            std::fs::set_permissions(&dst, meta.permissions()).map_err(|_| walk_error())?;
+        } else {
+            return Err(walk_error());
+        }
+    }
+    Ok(())
+}
+
+fn fallback_mv(args: &[String], cwd: &Path) -> FallbackOutput {
+    let Ok((paths, _, force)) = walk_args(args, "f") else {
+        return utility_error("mv", "invalid option");
     };
+    let [src, dst] = paths.as_slice() else {
+        return utility_error("mv", "expected SRC and DST");
+    };
+    let src = resolve_script_path(cwd, src);
+    let mut dst = resolve_script_path(cwd, dst);
+    if dst.is_dir()
+        && let Some(n) = src.file_name()
+    {
+        dst.push(n);
+    }
+    match dst.symlink_metadata() {
+        Ok(meta) if !force || meta.is_dir() => {
+            return utility_error("mv", "destination exists");
+        }
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return utility_error("mv", "cannot access destination");
+        }
+        _ => {}
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => FallbackOutput::ok(Vec::new()),
+        Err(_) => utility_error("mv", "rename failed"),
+    }
+}
+fn fallback_touch(args: &[String], cwd: &Path) -> FallbackOutput {
+    let Ok((paths, _, _)) = walk_args(args, "") else {
+        return utility_error("touch", "invalid option");
+    };
+    if paths.is_empty() {
+        return utility_error("touch", "missing operand");
+    }
+    for raw in paths {
+        let p = resolve_script_path(cwd, raw);
+        let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(p)
+        else {
+            return utility_error("touch", "cannot open input");
+        };
+        if file
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
+            .is_err()
+        {
+            return utility_error("touch", "cannot update modification time");
+        }
+    }
+    FallbackOutput::ok(Vec::new())
+}
 
+fn printf_stream(args: &[String], io: &Routes, limits: &Limits) -> Result<i32, Error> {
+    let Some(format) = args.first() else {
+        io.err.write(b"printf: missing format operand\n")?;
+        return Ok(1);
+    };
+    // Each conversion can emit up to MAX_PRINTF_WIDTH padding, plus its operand.
+    // Reject an oversized pass before allocating its output.
+    let conversions = format.bytes().filter(|b| *b == b'%').count();
     let operands = &args[1..];
-    let mut arg_idx = 0;
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
+    let max_operand = operands.iter().map(String::len).max().unwrap_or(0);
+    let bound = conversions
+        .saturating_mul(MAX_PRINTF_WIDTH.saturating_add(max_operand))
+        .saturating_add(format.len());
+    if bound > INTERMEDIATE_LIMIT {
+        return Err(Error::IntermediateLimit);
+    }
+    let mut index = 0;
     let mut code = 0;
-
     loop {
-        let start_idx = arg_idx;
-        let stopped = format_pass(
-            format,
-            operands,
-            &mut arg_idx,
-            &mut stdout,
-            &mut stderr,
-            &mut code,
-        );
-        if stopped || arg_idx >= operands.len() || arg_idx == start_idx {
+        limits.check()?;
+        let previous = index;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let stopped = format_pass(format, operands, &mut index, &mut out, &mut err, &mut code);
+        if out.len() > INTERMEDIATE_LIMIT || err.len() > INTERMEDIATE_LIMIT {
+            return Err(Error::IntermediateLimit);
+        }
+        io.out.write(&out)?;
+        io.err.write(&err)?;
+        if stopped || index >= operands.len() || index == previous {
             break;
         }
     }
-
-    FallbackOutput {
-        code,
-        stdout,
-        stderr,
-    }
+    Ok(code)
 }
 
 fn format_pass(
@@ -672,7 +1050,7 @@ fn resolve_dim(
         SpecDim::Star => {
             let raw = next_operand(operands, arg_idx);
             let parsed = parse_printf_int(raw, stderr, code);
-            usize::try_from(parsed.max(0))
+            usize::try_from(parsed.unsigned_abs())
                 .ok()
                 .map(|val| val.min(MAX_PRINTF_WIDTH))
         }
@@ -687,12 +1065,46 @@ fn apply_spec(
     stderr: &mut Vec<u8>,
     code: &mut i32,
 ) -> bool {
-    let width = resolve_dim(spec.width, operands, arg_idx, stderr, code);
+    let width = if matches!(spec.width, Some(SpecDim::Star)) {
+        let parsed = parse_printf_int(next_operand(operands, arg_idx), stderr, code);
+        if parsed < 0 {
+            let dynamic_spec = FormatSpec {
+                align: AlignMode::Left,
+                sign: spec.sign,
+                alt: spec.alt,
+                width: None,
+                precision: spec.precision,
+                conv: spec.conv,
+            };
+            let width = usize::try_from(parsed.unsigned_abs())
+                .ok()
+                .map(|v| v.min(MAX_PRINTF_WIDTH));
+            let precision = resolve_dim(spec.precision, operands, arg_idx, stderr, code);
+            let raw = next_operand(operands, arg_idx);
+            return apply_resolved_spec(&dynamic_spec, raw, width, precision, stdout, stderr, code);
+        }
+        usize::try_from(parsed.unsigned_abs())
+            .ok()
+            .map(|v| v.min(MAX_PRINTF_WIDTH))
+    } else {
+        resolve_dim(spec.width, operands, arg_idx, stderr, code)
+    };
     let precision = resolve_dim(spec.precision, operands, arg_idx, stderr, code);
+    let raw = next_operand(operands, arg_idx);
+    apply_resolved_spec(spec, raw, width, precision, stdout, stderr, code)
+}
+
+fn apply_resolved_spec(
+    spec: &FormatSpec,
+    raw: &str,
+    width: Option<usize>,
+    precision: Option<usize>,
+    stdout: &mut Vec<u8>,
+    stderr: &mut Vec<u8>,
+    code: &mut i32,
+) -> bool {
     let left_align = spec.align == AlignMode::Left;
     let zero_pad = spec.align == AlignMode::ZeroPad;
-    let raw = next_operand(operands, arg_idx);
-
     match spec.conv {
         b's' => {
             let text = precision.map_or(raw, |limit| truncate_utf8(raw, limit));
@@ -809,6 +1221,7 @@ fn format_unsigned_int(value: u128, spec: &FormatSpec, precision: Option<usize>)
     padded
 }
 
+#[allow(clippy::cast_possible_truncation)]
 fn format_float(value: f64, spec: &FormatSpec, precision: Option<usize>) -> String {
     let prec = precision.unwrap_or(6);
     let abs = value.abs();
@@ -816,6 +1229,36 @@ fn format_float(value: f64, spec: &FormatSpec, precision: Option<usize>) -> Stri
     let body = match spec.conv {
         b'e' => format!("{abs:.prec$e}"),
         b'E' => format!("{abs:.prec$E}"),
+        b'g' | b'G' => {
+            let digits = prec.max(1);
+            let digits_i32 = i32::try_from(digits).unwrap_or(i32::MAX);
+            let exp = if abs == 0.0 {
+                0
+            } else {
+                abs.log10().floor() as i32
+            };
+            if abs != 0.0 && (exp < -4 || exp >= digits_i32) {
+                let raw = format!("{abs:.places$e}", places = digits - 1);
+                let (mantissa, exponent) = raw.split_once('e').unwrap_or((&raw, "0"));
+                format!(
+                    "{}e{}",
+                    mantissa.trim_end_matches('0').trim_end_matches('.'),
+                    exponent
+                )
+            } else {
+                let places = if abs == 0.0 {
+                    digits - 1
+                } else {
+                    usize::try_from((digits_i32 - 1 - exp).max(0)).unwrap_or(0)
+                };
+                let raw = format!("{abs:.places$}");
+                if raw.contains('.') {
+                    raw.trim_end_matches('0').trim_end_matches('.').to_owned()
+                } else {
+                    raw
+                }
+            }
+        }
         _ => format!("{abs:.prec$}"),
     };
     format!("{prefix}{body}")
@@ -910,7 +1353,7 @@ fn parse_printf_int(raw: &str, stderr: &mut Vec<u8>, code: &mut i32) -> i128 {
     if let Some(val) = parsed {
         val
     } else {
-        let _ = writeln!(stderr_string(stderr), "printf: '{raw}': invalid integer");
+        let _ = writeln!(stderr_string(stderr), "printf: invalid integer");
         *code = 1;
         0
     }
@@ -930,7 +1373,7 @@ fn parse_printf_uint(raw: &str, stderr: &mut Vec<u8>, code: &mut i32) -> u128 {
     if let Some(val) = parse_radix_u128(unsigned) {
         val
     } else {
-        let _ = writeln!(stderr_string(stderr), "printf: '{raw}': invalid integer");
+        let _ = writeln!(stderr_string(stderr), "printf: invalid integer");
         *code = 1;
         0
     }
@@ -954,7 +1397,7 @@ fn parse_printf_float(raw: &str, stderr: &mut Vec<u8>, code: &mut i32) -> f64 {
     if let Ok(val) = trimmed.parse::<f64>() {
         val
     } else {
-        let _ = writeln!(stderr_string(stderr), "printf: '{raw}': invalid number");
+        let _ = writeln!(stderr_string(stderr), "printf: invalid number");
         *code = 1;
         0.0
     }
@@ -1061,6 +1504,23 @@ const fn out_string(buf: &mut Vec<u8>) -> VecWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{Input, Sink};
+
+    fn run(name: &str, args: &[String], input: &[u8]) -> FallbackOutput {
+        let io = Routes {
+            input: Input::bytes(input.to_vec()).unwrap(),
+            out: Sink::capture(None, false),
+            err: Sink::capture(None, false),
+        };
+        let limits = Limits::new(None, 100);
+        let code =
+            run_fallback(name, args, Path::new("."), &BTreeMap::new(), &io, &limits).unwrap();
+        FallbackOutput {
+            code,
+            stdout: io.out.take().unwrap(),
+            stderr: io.err.take().unwrap(),
+        }
+    }
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -1087,25 +1547,29 @@ mod tests {
 
     #[test]
     fn printf_formats_strings_integers_floats_and_cycles() {
-        let out = fallback_printf(&s(&[
-            "%s=%04d|%-4s|%.3s|%x|%X|%o|%.2f\\n",
-            "id",
-            "7",
-            "hi",
-            "abcdef",
-            "255",
-            "255",
-            "9",
-            "3.5",
-        ]));
+        let out = run(
+            "printf",
+            &s(&[
+                "%s=%04d|%-4s|%.3s|%x|%X|%o|%.2f\\n",
+                "id",
+                "7",
+                "hi",
+                "abcdef",
+                "255",
+                "255",
+                "9",
+                "3.5",
+            ]),
+            b"",
+        );
         assert_eq!(out.code, 0);
         assert_eq!(out.stdout, b"id=0007|hi  |abc|ff|FF|11|3.50\n");
 
-        let cycled = fallback_printf(&s(&["[%s]", "a", "b", "c"]));
+        let cycled = run("printf", &s(&["[%s]", "a", "b", "c"]), b"");
         assert_eq!(cycled.code, 0);
         assert_eq!(cycled.stdout, b"[a][b][c]");
 
-        let invalid = fallback_printf(&s(&["%d", "nope"]));
+        let invalid = run("printf", &s(&["%d", "nope"]), b"");
         assert_eq!(invalid.code, 1);
         assert_eq!(invalid.stdout, b"0");
         assert_ne!(invalid.stderr, [] as [u8; 0]);
@@ -1119,7 +1583,7 @@ mod tests {
         assert_eq!(miss.code, 1);
         assert_eq!(miss.stdout, [] as [u8; 0]);
         assert!(
-            String::from_utf8_lossy(&miss.stderr).contains("which: no missing-which-name in ("),
+            String::from_utf8_lossy(&miss.stderr).contains("which: command not found"),
             "stderr: {}",
             String::from_utf8_lossy(&miss.stderr)
         );
@@ -1136,17 +1600,46 @@ mod tests {
 
     #[test]
     fn cat_formats_lines_and_handles_missing_files() {
-        let numbered = fallback_cat(
-            &s(&["-n", "-s", "-E"]),
-            Some(b"one\n\n\ntwo\n"),
-            Path::new("."),
-            false,
-        );
+        let numbered = run("cat", &s(&["-n", "-s", "-E"]), b"one\n\n\ntwo\n");
         assert_eq!(numbered.code, 0);
         assert_eq!(numbered.stdout, b"     1\tone$\n     2\t$\n     3\ttwo$\n");
 
-        let missing = fallback_cat(&s(&["missing-file-12345"]), None, Path::new("."), false);
+        let missing = run("cat", &s(&["missing-file-12345"]), b"");
         assert_eq!(missing.code, 1);
         assert_ne!(missing.stderr, [] as [u8; 0]);
+        let replay = run("cat", &s(&["-", "-"]), b"once");
+        assert_eq!(replay.stdout, b"once");
+        assert_eq!(missing.stderr, b"cat: could not open input\n");
+    }
+
+    #[test]
+    fn printf_negative_width_and_general() {
+        let out = run(
+            "printf",
+            &s(&["[%*s][%-*s][%.3g]", "-4", "x", "4", "y", "12.345"]),
+            b"",
+        );
+        assert_eq!(out.stdout, b"[x   ][y   ][12.3]");
+    }
+
+    #[test]
+    fn sleep_respects_expired_limit() {
+        let io = Routes {
+            input: Input::Null,
+            out: Sink::Null,
+            err: Sink::Null,
+        };
+        let limits = Limits::new(Some(Duration::ZERO), 1);
+        assert!(matches!(
+            run_fallback(
+                "sleep",
+                &s(&["1"]),
+                Path::new("."),
+                &BTreeMap::new(),
+                &io,
+                &limits
+            ),
+            Err(Error::Timeout)
+        ));
     }
 }

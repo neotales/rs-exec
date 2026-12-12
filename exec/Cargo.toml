@@ -1,7 +1,7 @@
 [package]
 name = "neotales-exec"
 description = "Run external commands and pipelines with owned, chainable builders and no shell evaluation"
-version = "0.0.0-alpha.6"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -12,8 +12,16 @@ keywords = ["process", "command", "pipeline", "subprocess"]
 categories = ["os", "command-line-interface"]
 
 [dependencies]
-neotales-args = "0.0.0-alpha.1"
+neotales-args = "0.1"
 process-wrap = { version = "10", default-features = false, features = ["std", "job-object", "process-group"] }
+
+[target.'cfg(unix)'.dependencies]
+# Already used by process-wrap; makes managed pipe reads cancellable on Unix.
+nix = { version = "0.31.1", default-features = false, features = ["fs", "poll"] }
+
+[target.'cfg(windows)'.dependencies]
+# Safe readiness checks for the overlapped std::process pipe handles.
+win-pipes-sys = "0.1.1"
 
 [lints]
 workspace = true

@@ -2,24 +2,25 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use crate::defaults::{CommandDefaults, OutputLimitPolicy, Override};
+use crate::defaults::{CommandDefaults, ExecutionOverrides, OutputLimitPolicy};
 use crate::error::Error;
 use crate::log::{
     CommandView, Hook, LoggerHandle, LoggerList, add_instance_logger, global_hooks,
     has_global_loggers,
 };
-use crate::output::{Output, Stage};
-use crate::pipeline::{ManagedChild, Pipeline, wait_single_with_timeout};
+use crate::output::Output;
+use crate::pipeline::{Mode, Pipeline};
 
 /// An iterator over the arguments of a [`Command`], returned by [`Command::get_args`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CommandArgs<'a>(std::slice::Iter<'a, OsString>);
 
 impl<'a> Iterator for CommandArgs<'a> {
@@ -47,8 +48,26 @@ impl DoubleEndedIterator for CommandArgs<'_> {
 }
 
 /// An iterator over the explicit environment changes of a [`Command`], returned by [`Command::get_envs`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CommandEnvs<'a>(std::slice::Iter<'a, (OsString, Option<OsString>)>);
+
+impl fmt::Debug for CommandArgs<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CommandArgs")
+            .field("remaining", &self.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for CommandEnvs<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CommandEnvs")
+            .field("remaining", &self.len())
+            .finish()
+    }
+}
 
 impl<'a> Iterator for CommandEnvs<'a> {
     type Item = (&'a OsStr, Option<&'a OsStr>);
@@ -99,14 +118,11 @@ pub struct Command {
     stdin: Option<Stdio>,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
-    max_output_bytes: Override<usize>,
-    output_limit_policy: Option<OutputLimitPolicy>,
-    isolate_process_tree: Option<bool>,
-    timeout: Override<Duration>,
-    ignore_defaults: bool,
+    overrides: ExecutionOverrides,
     loggers: Option<LoggerList>,
     logging_disabled: bool,
     temporary_file: Option<PathBuf>,
+    owned_temp: Option<OwnedTempFile>,
     #[cfg(windows)]
     raw_arg_indices: Vec<usize>,
 }
@@ -115,17 +131,13 @@ impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Command")
-            .field("program", &self.program)
-            .field("arguments", &self.arguments)
+            .field("argument_count", &self.arguments.len())
+            .field("environment_changes", &self.environment.len())
             .field("env_cleared", &self.env_cleared)
-            .field("working_directory", &self.working_directory)
-            .field("max_output_bytes", &self.max_output_bytes)
-            .field("output_limit_policy", &self.output_limit_policy)
-            .field("isolate_process_tree", &self.isolate_process_tree)
-            .field("timeout", &self.timeout)
-            .field("ignore_defaults", &self.ignore_defaults)
+            .field("has_working_directory", &self.working_directory.is_some())
+            .field("overrides", &self.overrides)
             .field("logging_disabled", &self.logging_disabled)
-            .field("temporary_file", &self.temporary_file)
+            .field("has_temporary_file", &self.temp_file().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -134,8 +146,14 @@ impl Command {
     /// Creates a command for `program`.
     #[must_use]
     pub fn new(program: impl AsRef<OsStr>) -> Self {
+        Self::new_owned(program.as_ref().to_os_string())
+    }
+
+    /// Creates a command, taking ownership of the program name without copying it.
+    #[must_use]
+    pub fn new_owned(program: OsString) -> Self {
         Self {
-            program: program.as_ref().to_os_string(),
+            program,
             arguments: Vec::new(),
             environment: Vec::new(),
             env_index: HashMap::new(),
@@ -144,14 +162,11 @@ impl Command {
             stdin: None,
             stdout: None,
             stderr: None,
-            max_output_bytes: Override::Inherit,
-            output_limit_policy: None,
-            isolate_process_tree: None,
-            timeout: Override::Inherit,
-            ignore_defaults: false,
+            overrides: ExecutionOverrides::default(),
             loggers: None,
             logging_disabled: false,
             temporary_file: None,
+            owned_temp: None,
             #[cfg(windows)]
             raw_arg_indices: Vec::new(),
         }
@@ -159,16 +174,22 @@ impl Command {
 
     /// Splits `command` into a program and arguments, without a shell.
     ///
-    /// Quoting is handled by [`neotales_args::split()`]; `$HOME`, `$(...)`, `|` and `>` stay ordinary
+    /// Quoting is handled by [`neotales_args::try_split()`]; `$HOME`, `$(...)`, `|` and `>` stay ordinary
     /// characters and are never expanded or interpreted.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyCommand`] when `command` contains no program name.
+    /// Returns [`Error::EmptyCommand`] if there is no program name, or [`Error::Parse`] with the
+    /// byte offset of an unterminated quote.
     pub fn parse(command: &str) -> Result<Self, Error> {
-        let mut tokens = neotales_args::split(command).into_iter();
-        let program = tokens.next().ok_or(Error::EmptyCommand)?;
-        Ok(Self::new(program).args(tokens))
+        let mut tokens = neotales_args::try_split(command)
+            .map_err(Error::Parse)?
+            .into_iter();
+        let program = tokens
+            .next()
+            .filter(|name| !name.is_empty())
+            .ok_or(Error::EmptyCommand)?;
+        Ok(Self::new_owned(program.into()).args_owned(tokens.map(OsString::from)))
     }
 
     /// Appends one argument.
@@ -190,6 +211,13 @@ impl Command {
         self
     }
 
+    /// Appends owned arguments without copying their buffers.
+    #[must_use]
+    pub fn args_owned(mut self, args: impl IntoIterator<Item = OsString>) -> Self {
+        self.arguments.extend(args);
+        self
+    }
+
     /// Appends a raw Windows argument verbatim without quoting or escaping, matching
     /// [`std::os::windows::process::CommandExt::raw_arg`].
     #[cfg(windows)]
@@ -203,6 +231,9 @@ impl Command {
     }
 
     /// Inserts or updates an environment variable mapping for this process only.
+    ///
+    /// Builder-side key lookup folds ASCII case on Windows. The OS applies native environment
+    /// rules at spawn time.
     #[must_use]
     pub fn env(mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> Self {
         self.set_env(key.as_ref(), val.as_ref());
@@ -297,7 +328,7 @@ impl Command {
     /// [`Command::fail_on_output_limit`] to abort on overflow instead.
     #[must_use]
     pub const fn max_output_bytes(mut self, limit: usize) -> Self {
-        self.max_output_bytes = Override::Set(limit);
+        self.overrides.limit(Some(limit));
         self
     }
 
@@ -305,42 +336,43 @@ impl Command {
     /// [`crate::set_defaults`].
     #[must_use]
     pub const fn no_output_limit(mut self) -> Self {
-        self.max_output_bytes = Override::Clear;
+        self.overrides.limit(None);
         self
     }
 
     /// Controls whether exceeding `max_output_bytes` truncates output or aborts the process.
     #[must_use]
     pub const fn output_limit_policy(mut self, policy: OutputLimitPolicy) -> Self {
-        self.output_limit_policy = Some(policy);
+        self.overrides.policy(policy);
         self
     }
 
     /// Convenience helper setting [`OutputLimitPolicy::Abort`] when `fail` is `true` and
     /// [`OutputLimitPolicy::Truncate`] when `fail` is `false`.
     #[must_use]
-    pub const fn fail_on_output_limit(mut self, fail: bool) -> Self {
-        self.output_limit_policy = Some(if fail {
+    pub const fn fail_on_output_limit(self, fail: bool) -> Self {
+        self.output_limit_policy(if fail {
             OutputLimitPolicy::Abort
         } else {
             OutputLimitPolicy::Truncate
-        });
-        self
+        })
     }
 
     /// Configures whether this command runs inside an isolated process group (Unix) or job object
     /// (Windows) so cleanup kills the entire descendant tree.
     #[must_use]
     pub const fn isolate_process_tree(mut self, isolate: bool) -> Self {
-        self.isolate_process_tree = Some(isolate);
+        self.overrides.isolate(isolate);
         self
     }
 
     /// Limits total execution time for this command, killing the process tree and returning
-    /// [`Error::TimedOut`] if exceeded.
+    /// [`Error::TimedOut`] if exceeded. The clock covers stage startup and pipe drain, but
+    /// cannot interrupt a synchronous spawn or logging hook. Cleanup has a separate finite grace
+    /// period. On Unix, descendants that leave the process group are not contained.
     #[must_use]
     pub const fn timeout(mut self, duration: Duration) -> Self {
-        self.timeout = Override::Set(duration);
+        self.overrides.timeout(Some(duration));
         self
     }
 
@@ -348,14 +380,24 @@ impl Command {
     /// [`crate::set_defaults`].
     #[must_use]
     pub const fn no_timeout(mut self) -> Self {
-        self.timeout = Override::Clear;
+        self.overrides.timeout(None);
         self
     }
 
-    /// Ignores application-wide defaults configured via [`crate::set_defaults`] for this command.
+    /// Uses an empty baseline for this stage instead of any global or supplied defaults.
     #[must_use]
     pub const fn ignore_defaults(mut self) -> Self {
-        self.ignore_defaults = true;
+        self.overrides.ignore_defaults();
+        self
+    }
+
+    /// Uses a caller-owned baseline for this stage instead of global or pipeline defaults.
+    ///
+    /// Explicit command settings still win. [`Command::ignore_defaults`] takes precedence
+    /// over this baseline.
+    #[must_use]
+    pub const fn with_defaults(mut self, defaults: CommandDefaults) -> Self {
+        self.overrides.with_defaults(defaults);
         self
     }
 
@@ -416,28 +458,72 @@ impl Command {
     /// The temporary file this command was built from, when a script runtime wrote one.
     #[must_use]
     pub fn temp_file(&self) -> Option<&Path> {
-        self.temporary_file.as_deref()
+        self.temporary_file
+            .as_deref()
+            .or_else(|| self.owned_temp.as_ref().map(|guard| guard.file.as_path()))
     }
 
     /// Records the temporary file this command was built from.
     ///
-    /// A script runtime that materialises source on disk sets this so the caller can name it. The
-    /// crate never deletes the file.
+    /// This is metadata, not an ownership transfer. The crate does not delete a path supplied
+    /// only through this method, and this method does not disarm an existing owned guard.
     #[must_use]
     pub fn with_temp_file(mut self, path: PathBuf) -> Self {
         self.temporary_file = Some(path);
         self
     }
 
-    /// Executes the command as a child process, returning a handle to it.
+    /// Takes ownership of a temporary file and its private directory.
+    ///
+    /// Use only with a newly created absolute file path directly inside an absolute directory
+    /// under your exclusive control. Managed execution removes the file and then the empty
+    /// directory after waiting, including on failure. Dropping an unused command attempts the
+    /// same cleanup, without reporting filesystem errors. Other directory entries are not removed.
+    #[must_use]
+    pub fn with_owned_temp_file(
+        mut self,
+        file: impl Into<PathBuf>,
+        private_dir: impl Into<PathBuf>,
+    ) -> Self {
+        self.owned_temp = Some(OwnedTempFile {
+            file: file.into(),
+            directory: private_dir.into(),
+            file_removed: false,
+            armed: true,
+        });
+        self.temporary_file = None;
+        self
+    }
+
+    /// Disarms temporary-file cleanup and transfers responsibility to the caller.
+    ///
+    /// Save the path from [`Command::temp_file`] first. The caller must keep the file until the
+    /// command no longer needs it and remove both it and its private directory when finished.
+    #[must_use]
+    pub fn persist_temp_file(mut self) -> Self {
+        if let Some(guard) = self.owned_temp.take() {
+            self.temporary_file = Some(guard.persist());
+        }
+        self
+    }
+
+    /// Executes the command as a raw child process, returning its standard handle.
     ///
     /// By default, stdin, stdout, and stderr are inherited from the parent unless configured with
     /// [`Command::stdin`], [`Command::stdout`], or [`Command::stderr`].
+    /// The caller must manage pipe handles and wait for or kill the child. This method does not
+    /// apply timeouts, output limits, or process-tree isolation.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Spawn`] when the program cannot start.
+    /// Returns [`Error::InvalidInput`] for malformed process fields, [`Error::Spawn`] when the
+    /// process cannot start, or [`Error::OwnedTempFile`] unless owned cleanup is disarmed with
+    /// [`Command::persist_temp_file`].
     pub fn spawn(mut self) -> Result<Child, Error> {
+        self.validate()?;
+        if self.owned_temp.is_some() {
+            return Err(Error::OwnedTempFile);
+        }
         self.fire_hooks();
         let mut command = self.build_process_command_with_stdio();
         command.spawn().map_err(|source| Error::Spawn {
@@ -448,63 +534,20 @@ impl Command {
 
     /// Executes a command as a child process, waiting for it to finish and collecting its status.
     ///
-    /// By default, stdin, stdout, and stderr are inherited from the parent unless configured with
-    /// [`Command::stdin`], [`Command::stdout`], or [`Command::stderr`].
+    /// Standard I/O inherits by default. Explicit piped output is drained without retaining bytes,
+    /// and piped stdin receives EOF. Timeouts and isolation apply, but capture limits do not.
+    /// A signal is reported in the native status, not as [`Error::Terminated`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Spawn`] when the program cannot start and [`Error::Wait`] when its status
-    /// cannot be collected.
-    pub fn status(mut self) -> Result<ExitStatus, Error> {
-        self.fire_hooks();
-        let mut command = self.build_process_command_with_stdio();
-        let mut child = command.spawn().map_err(|source| Error::Spawn {
-            program: self.program.clone(),
-            source,
-        })?;
-
-        let mut drainers: Vec<JoinHandle<()>> = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            match spawn_drain(out) {
-                Ok(handle) => drainers.push(handle),
-                Err(source) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::Spawn {
-                        program: self.program,
-                        source,
-                    });
-                }
-            }
-        }
-        if let Some(err) = child.stderr.take() {
-            match spawn_drain(err) {
-                Ok(handle) => drainers.push(handle),
-                Err(source) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    for handle in drainers {
-                        let _ = handle.join();
-                    }
-                    return Err(Error::Spawn {
-                        program: self.program,
-                        source,
-                    });
-                }
-            }
-        }
-
-        let status = child.wait().map_err(|source| Error::Wait {
-            program: self.program,
-            source,
-        });
-        for handle in drainers {
-            let _ = handle.join();
-        }
-        status
+    /// Returns an error if validation, startup, drain, wait, or timeout handling fails.
+    pub fn status(self) -> Result<ExitStatus, Error> {
+        Pipeline::new(vec![self])
+            .execute(Mode::Status)
+            .map(|output| output.status)
     }
 
-    /// Captures stdout and stderr and inherits nothing.
+    /// Captures stdout and stderr by default, while respecting explicit stdio handles.
     ///
     /// Standard input defaults to empty unless configured with [`Command::stdin`], so a program
     /// that reads it sees end of file immediately.
@@ -560,61 +603,7 @@ impl Command {
     /// cannot be collected, [`Error::TimedOut`] when the configured timeout expires, and
     /// [`Error::Terminated`] when a signal killed it.
     pub fn quiet(self) -> Result<Output, Error> {
-        let started_at = SystemTime::now();
-        self.fire_hooks();
-
-        let base = if self.ignore_defaults {
-            CommandDefaults::default()
-        } else {
-            crate::defaults()
-        };
-        let isolate = self
-            .isolate_process_tree
-            .unwrap_or_else(|| base.get_isolate_process_tree());
-        let timeout = self.timeout.resolve(base.get_timeout());
-
-        let mut command = self.process_command();
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let mut child =
-            ManagedChild::spawn(command, isolate || timeout.is_some()).map_err(|source| {
-                Error::Spawn {
-                    program: self.program.clone(),
-                    source,
-                }
-            })?;
-        let status = wait_single_with_timeout(&mut child, &self.program, timeout)?;
-        let code = status.code().ok_or_else(|| Error::Terminated {
-            program: self.program.clone(),
-        })?;
-
-        let stage = Stage {
-            program: self.program.clone(),
-            args: self.arguments.clone(),
-            status,
-            code,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-        };
-
-        Ok(Output {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            status,
-            code,
-            program: self.program,
-            args: self.arguments,
-            started_at,
-            ended_at: SystemTime::now(),
-            stages: vec![stage],
-        })
+        Pipeline::new(vec![self]).execute(Mode::Quiet)
     }
 
     /// Starts a pipeline with this command as the first stage.
@@ -627,7 +616,7 @@ impl Command {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::EmptyCommand`] when `command` contains no program name.
+    /// Returns the same errors as [`Command::parse`].
     pub fn pipe_parse(self, command: &str) -> Result<Pipeline, Error> {
         let next = Self::parse(command)?;
         Ok(self.pipe(next))
@@ -645,24 +634,14 @@ impl Command {
         }
     }
 
-    pub(crate) const fn output_limit_override(&self) -> Override<usize> {
-        self.max_output_bytes
+    pub(crate) fn resolve(&self, fallback: CommandDefaults) -> CommandDefaults {
+        self.overrides.apply(self.overrides.base(fallback))
     }
 
-    pub(crate) const fn output_limit_policy_override(&self) -> Option<OutputLimitPolicy> {
-        self.output_limit_policy
-    }
-
-    pub(crate) const fn isolate_process_tree_override(&self) -> Option<bool> {
-        self.isolate_process_tree
-    }
-
-    pub(crate) const fn timeout_override(&self) -> Override<Duration> {
-        self.timeout
-    }
-
-    pub(crate) const fn ignores_defaults(&self) -> bool {
-        self.ignore_defaults
+    pub(crate) fn cleanup_temp(&mut self) -> io::Result<()> {
+        self.owned_temp
+            .as_mut()
+            .map_or(Ok(()), OwnedTempFile::cleanup)
     }
 
     pub(crate) fn take_stdin(&mut self) -> Option<Stdio> {
@@ -677,8 +656,46 @@ impl Command {
         self.stderr.take()
     }
 
-    pub(crate) fn arguments_slice(&self) -> &[OsString] {
-        &self.arguments
+    pub(crate) fn into_invocation(self) -> (OsString, Vec<OsString>) {
+        (self.program, self.arguments)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        fn has_nul(value: &OsStr) -> bool {
+            value.as_encoded_bytes().contains(&0)
+        }
+
+        if self.program.is_empty() {
+            return Err(Error::EmptyCommand);
+        }
+        if has_nul(&self.program) {
+            return Err(Error::InvalidInput { field: "program" });
+        }
+        if self.arguments.iter().any(|arg| has_nul(arg)) {
+            return Err(Error::InvalidInput { field: "argument" });
+        }
+        if self
+            .working_directory
+            .as_deref()
+            .is_some_and(|dir| has_nul(dir.as_os_str()))
+        {
+            return Err(Error::InvalidInput {
+                field: "working directory",
+            });
+        }
+        for (key, value) in &self.environment {
+            if key.is_empty() || has_nul(key) || key.as_encoded_bytes().contains(&b'=') {
+                return Err(Error::InvalidInput {
+                    field: "environment key",
+                });
+            }
+            if value.as_deref().is_some_and(has_nul) {
+                return Err(Error::InvalidInput {
+                    field: "environment value",
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn process_command(&self) -> ProcessCommand {
@@ -777,10 +794,51 @@ impl Command {
     }
 }
 
-fn spawn_drain<R: io::Read + Send + 'static>(mut reader: R) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new().spawn(move || {
-        let _ = io::copy(&mut reader, &mut io::sink());
-    })
+struct OwnedTempFile {
+    file: PathBuf,
+    directory: PathBuf,
+    file_removed: bool,
+    armed: bool,
+}
+
+impl OwnedTempFile {
+    fn cleanup(&mut self) -> io::Result<()> {
+        fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        }
+
+        if !self.armed {
+            return Ok(());
+        }
+        if !self.directory.is_absolute() || self.file.parent() != Some(self.directory.as_path()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid temporary path",
+            ));
+        }
+        if !self.file_removed {
+            ignore_missing(fs::remove_file(&self.file))?;
+            self.file_removed = true;
+        }
+        // Never recursively remove the directory, even if the child wrote other files.
+        ignore_missing(fs::remove_dir(&self.directory))?;
+        self.armed = false;
+        Ok(())
+    }
+
+    fn persist(mut self) -> PathBuf {
+        self.armed = false;
+        std::mem::take(&mut self.file)
+    }
+}
+
+impl Drop for OwnedTempFile {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
 }
 
 #[cfg(any(windows, test))]

@@ -1,23 +1,31 @@
 [package]
 name = "neotales-exec-script"
-description = "Portable command script parser and runner (.vrun) with gotmpl, sprig, env, and dotenv support"
-version = "0.0.0-alpha.6"
+description = "Portable command script parser and runner (.vrun)"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/neotales/rs-exec"
 authors = ["x0craft"]
 readme = "README.md"
-keywords = ["script", "shell", "vrun", "gotmpl", "dotenv"]
+keywords = ["script", "shell", "vrun", "dotenv"]
 categories = ["os", "command-line-utilities"]
 
 [dependencies]
-neotales-args = "0.0.0-alpha.1"
-neotales-exec = { path = "../exec", version = "0.0.0-alpha.6" }
-neotales-env = "0.0.0-alpha.1"
-neotales-dotenv = "0.0.0-alpha.1"
-neotales-sprig = "0.0.0-alpha.1"
-neotales-gotmpl = "0.0.0-alpha.1"
+neotales-args = "0.1"
+neotales-exec = { path = "../exec", version = "=0.1.0" }
+neotales-env = "0.1"
+neotales-dotenv = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31.1", default-features = false, features = ["poll"] }
+
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
+win-pipes-sys = "0.1.1"
+
+[dev-dependencies]
+serde_json = "1"
 
 [lints]
 workspace = true

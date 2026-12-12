@@ -1,115 +1,116 @@
-//! Script runner, builtins, environment expansion, pipelines, and I/O redirection.
+//! Execution of parsed scripts. A stage owns its state; only I/O routes and budgets are shared.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::rc::Rc;
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use neotales_dotenv::QuoteStyle;
-use neotales_env::ExpandOptions;
-use neotales_exec::Command;
-use neotales_gotmpl::Value;
+use neotales_env::{EnvError, ExpandOptions, LimitKind};
+use neotales_exec::{Command, ResolveError};
 
+use crate::Error;
 use crate::ast::{
-    CommandExpr, CompareOp, Condition, IfExpr, List, ListOp, MAX_NESTING_DEPTH, Node, Pipeline,
-    Redirect, Script, SwitchExpr, TestOp, TryExpr, Word, WordPart,
+    CommandExpr, CompareOp, Condition, ForExpr, ForSource, IfExpr, List, ListOp, Node, Pipeline,
+    Redirect, Script, SwitchExpr, TestOp, TryExpr, WhileExpr, Word, WordPart,
 };
 use crate::builtins::{is_fallback_builtin, run_fallback};
-use crate::error::Error;
-use crate::path::resolve_in_env_path;
-use crate::template::render_template;
+use crate::path::{executable_test, glob_paths, resolve_command};
+use crate::transport::{INTERMEDIATE_LIMIT, Input, Limits, Routes, Sink, io_error, read_bounded};
 
-/// The default file extension recognized for portable scripts.
+/// File extension recognized by default.
 pub const DEFAULT_EXTENSION: &str = ".vrun";
+const MAX_STAGE_COUNT: usize = 64;
+const KEY_NAME: &str = "vrun";
+type Env = BTreeMap<String, String>;
 
 /// The result of executing a portable script.
 #[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ScriptOutput {
-    /// Exit code of the last statement executed (or `0` for an empty script).
+    /// Exit status of the final statement, or `0` for an empty script.
     pub code: i32,
-    /// Captured standard output bytes (empty when running with inherited stdio).
+    /// Captured standard output; empty when inheriting standard streams.
     pub stdout: Vec<u8>,
-    /// Captured standard error bytes (empty when running with inherited stdio).
+    /// Captured standard error; empty when inheriting standard streams.
     pub stderr: Vec<u8>,
-    /// Final environment variables after all top-level `export` and `dotenv` commands ran.
+    /// Final script environment, without the read-only runtime variables.
     pub env: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for ScriptOutput {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ScriptOutput")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptOutput")
             .field("code", &self.code)
-            .field("stdout", &self.stdout)
-            .field("stderr", &self.stderr)
+            .field("stdout_bytes", &self.stdout.len())
+            .field("stderr_bytes", &self.stderr.len())
             .field("env_count", &self.env.len())
             .finish_non_exhaustive()
     }
 }
 
 impl ScriptOutput {
-    /// Whether the script finished with exit code `0`.
+    /// Whether the script finished with status `0`.
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.code == 0
     }
 
-    /// Standard output as text, with invalid UTF-8 replaced.
+    /// Standard output decoded lossily as UTF-8.
     #[must_use]
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
 
-    /// Standard error as text, with invalid UTF-8 replaced.
+    /// Standard error decoded lossily as UTF-8.
     #[must_use]
     pub fn error_text(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
 
-    /// Standard output split into lines.
+    /// Standard output split into lines; line endings are removed.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
-        split_lines(&self.stdout)
+        split_lines(&self.stdout).collect()
     }
 
-    /// Standard error split into lines.
+    /// Standard error split into lines; line endings are removed.
     #[must_use]
     pub fn error_lines(&self) -> Vec<String> {
-        split_lines(&self.stderr)
+        split_lines(&self.stderr).collect()
     }
 }
 
 /// Configures and executes portable `.vrun` scripts.
 #[derive(Clone)]
 pub struct Runner {
-    env: BTreeMap<String, String>,
+    env: Env,
     cwd: Option<PathBuf>,
     args: Vec<String>,
-    data: BTreeMap<String, Value>,
     extension: String,
-    templates: bool,
     fail_fast: bool,
     max_output_bytes: Option<usize>,
+    max_loop_iterations: usize,
+    timeout: Option<Duration>,
 }
 
 impl fmt::Debug for Runner {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Runner")
-            .field("cwd", &self.cwd)
-            .field("args", &self.args)
-            .field("extension", &self.extension)
-            .field("templates", &self.templates)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Runner")
+            .field("has_cwd", &self.cwd.is_some())
+            .field("arg_count", &self.args.len())
+            .field("env_count", &self.env.len())
             .field("fail_fast", &self.fail_fast)
             .field("max_output_bytes", &self.max_output_bytes)
-            .field("env_count", &self.env.len())
-            .field("data_count", &self.data.len())
+            .field("max_loop_iterations", &self.max_loop_iterations)
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -121,44 +122,40 @@ impl Default for Runner {
 }
 
 impl Runner {
-    /// Creates a new runner seeded with the current process environment and `.vrun` extension.
-    ///
-    /// On Windows, if `C:\Program Files\Git\usr\bin` exists on disk, it is included in `PATH`
-    /// after any OpenSSH directory so system OpenSSH takes precedence over Git's bundled `ssh`.
+    /// Seeds the runner with the Unicode entries in the current process environment.
     #[must_use]
     pub fn new() -> Self {
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut env: BTreeMap<String, String> = std::env::vars().collect();
-        #[cfg(windows)]
-        crate::path::augment_windows_env_path(&mut env);
-
+        let env = std::env::vars_os()
+            .filter_map(|(key, val)| Some((key.into_string().ok()?, val.into_string().ok()?)))
+            .filter(|(key, _)| runtime_variable(key).is_none())
+            .collect();
         Self {
             env,
             cwd: None,
             args: Vec::new(),
-            data: BTreeMap::new(),
             extension: DEFAULT_EXTENSION.to_owned(),
-            templates: true,
             fail_fast: false,
             max_output_bytes: None,
+            max_loop_iterations: 100_000,
+            timeout: Some(Duration::from_secs(300)),
         }
     }
 
-    /// Sets the working directory for the script and relative `dotenv` / redirection paths.
+    /// Sets the script working directory, relative to the host working directory if not absolute.
     #[must_use]
     pub fn current_dir(mut self, dir: impl AsRef<Path>) -> Self {
         self.cwd = Some(dir.as_ref().to_path_buf());
         self
     }
 
-    /// Sets an initial environment variable for the script.
+    /// Sets an initial variable. Read-only runtime names are ignored.
     #[must_use]
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        env_insert(&mut self.env, key.into(), value.into());
+        let _ = write_env(&mut self.env, key.into(), Some(value.into()));
         self
     }
 
-    /// Sets multiple initial environment variables for the script.
+    /// Sets several initial variables.
     #[must_use]
     pub fn envs<I, K, V>(mut self, vars: I) -> Self
     where
@@ -167,33 +164,33 @@ impl Runner {
         V: Into<String>,
     {
         for (key, value) in vars {
-            env_insert(&mut self.env, key.into(), value.into());
+            let _ = write_env(&mut self.env, key.into(), Some(value.into()));
         }
         self
     }
 
-    /// Removes an environment variable from the runner's initial environment.
+    /// Removes a variable from the initial environment.
     #[must_use]
     pub fn env_remove(mut self, key: &str) -> Self {
         env_remove(&mut self.env, key);
         self
     }
 
-    /// Clears all initial environment variables from the runner.
+    /// Clears the initial environment. Runtime variables remain available.
     #[must_use]
     pub fn env_clear(mut self) -> Self {
         self.env.clear();
         self
     }
 
-    /// Appends one positional script argument (available as `$1`, `$2`, ... and `.args`).
+    /// Appends a positional argument.
     #[must_use]
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());
         self
     }
 
-    /// Appends positional script arguments.
+    /// Appends positional arguments without reparsing them.
     #[must_use]
     pub fn args<I, S>(mut self, args: I) -> Self
     where
@@ -204,142 +201,128 @@ impl Runner {
         self
     }
 
-    /// Splits `command_line` with [`neotales_args::split()`] and appends the resulting arguments.
+    /// Splits arguments using [`neotales_args::split`] before appending them.
     #[must_use]
     pub fn args_line(self, command_line: &str) -> Self {
         self.args(neotales_args::split(command_line))
     }
 
-    /// Adds a custom key/value to the `gotmpl` data model.
-    #[must_use]
-    pub fn data(mut self, key: impl Into<String>, value: Value) -> Self {
-        self.data.insert(key.into(), value);
-        self
-    }
-
-    /// Sets the script file extension recognised by [`Runner::is_script_file`] and
-    /// [`Runner::run_script`] / [`Runner::output_script`].
-    ///
-    /// A leading `.` is added automatically when omitted.
+    /// Sets the extension used by the script-or-file convenience methods.
     #[must_use]
     pub fn extension(mut self, ext: impl Into<String>) -> Self {
         let ext = ext.into();
-        if ext.is_empty() || ext.starts_with('.') {
-            self.extension = ext;
+        self.extension = if ext.is_empty() || ext.starts_with('.') {
+            ext
         } else {
-            self.extension = format!(".{ext}");
-        }
+            format!(".{ext}")
+        };
         self
     }
 
-    /// Enables or disables `gotmpl` pre-rendering (enabled by default).
-    ///
-    /// Templates render raw `.vrun` source before parsing, so untrusted values should be passed via
-    /// runtime environment variables (`$VAR`) or positional arguments (`$1`) rather than interpolated
-    /// into source with `{{ ... }}`.
-    #[must_use]
-    pub const fn templates(mut self, enabled: bool) -> Self {
-        self.templates = enabled;
-        self
-    }
-
-    /// Stops executing further top-level statements when a statement returns a non-zero exit code.
+    /// Sets the initial `set -e` state.
     #[must_use]
     pub const fn fail_fast(mut self, enabled: bool) -> Self {
         self.fail_fast = enabled;
         self
     }
 
-    /// Limits the number of captured bytes retained per stream (`stdout` and `stderr`) across a
-    /// script execution.
-    ///
-    /// Excess subprocess output continues to be drained and discarded so children cannot deadlock.
+    /// Retains at most `limit` bytes per final capture stream. Does not limit pipes,
+    /// redirected output, or substitution transport.
     #[must_use]
     pub const fn max_output_bytes(mut self, limit: usize) -> Self {
         self.max_output_bytes = Some(limit);
         self
     }
 
-    /// Returns the configured script file extension (default `".vrun"`).
+    /// Limits total loop body entries across the whole script; `0` permits no entries.
+    #[must_use]
+    pub const fn max_loop_iterations(mut self, limit: usize) -> Self {
+        self.max_loop_iterations = limit;
+        self
+    }
+
+    /// Sets the shared execution time budget (default: five minutes).
+    #[must_use]
+    pub const fn timeout(mut self, duration: Duration) -> Self {
+        self.timeout = Some(duration);
+        self
+    }
+
+    /// Disables the script-wide deadline, without removing other limits.
+    #[must_use]
+    pub const fn no_timeout(mut self) -> Self {
+        self.timeout = None;
+        self
+    }
+
+    /// Returns the script extension (default `.vrun`).
     #[must_use]
     pub fn get_extension(&self) -> &str {
         &self.extension
     }
 
-    /// Reports whether `text` names a script file according to the configured extension.
-    ///
-    /// A single-line string whose trimmed text ends with [`Runner::get_extension`] is treated as a
-    /// script path. Multi-line strings are always treated as inline script source.
+    /// Whether `text` is a single line ending with the configured nonempty extension.
     #[must_use]
     pub fn is_script_file(&self, text: &str) -> bool {
-        if self.extension.is_empty() || text.contains('\n') || text.contains('\r') {
-            return false;
-        }
-        text.trim().ends_with(&self.extension)
+        !self.extension.is_empty()
+            && !text.contains(['\n', '\r'])
+            && text.trim().ends_with(&self.extension)
     }
 
-    /// Renders `gotmpl` expressions in `source` using the runner's model without executing it.
-    ///
-    /// Note that template output is parsed as `.vrun` script source during execution; pass untrusted
-    /// inputs as runtime environment variables (`$VAR`) or positional arguments (`$1`) instead of
-    /// interpolating them via `{{ ... }}`.
+    /// Parses and runs inline source, inheriting the unredirected standard streams.
     ///
     /// # Errors
-    ///
-    /// Returns [`Error::Template`] if template parsing or rendering fails, or [`Error::Io`] if
-    /// the current working directory cannot be determined.
-    pub fn render(&self, source: &str) -> Result<String, Error> {
-        if !self.templates {
-            return Ok(source.to_owned());
-        }
-        let cwd = self.resolved_cwd()?;
-        render_template(source, &self.env, &cwd, &self.args, &self.data)
-    }
-
-    /// Renders, parses, and runs inline script `source`, inheriting unredirected stdio.
-    ///
-    /// # Errors
-    ///
-    /// Returns template, parse, environment, I/O, builtin, or command execution errors.
+    /// Returns parse or execution errors, including budget exhaustion.
     pub fn run(&self, source: &str) -> Result<ScriptOutput, Error> {
-        self.execute(source, false)
+        let limits = self.limits();
+        self.execute(&Script::parse(source)?, false, limits)
     }
 
-    /// Renders, parses, and runs inline script `source`, capturing unredirected stdout and stderr.
+    /// Parses and runs inline source, capturing unredirected output and using EOF for stdin.
     ///
     /// # Errors
-    ///
-    /// Returns template, parse, environment, I/O, builtin, or command execution errors.
+    /// Returns parse or execution errors, including budget exhaustion.
     pub fn output(&self, source: &str) -> Result<ScriptOutput, Error> {
-        self.execute(source, true)
+        let limits = self.limits();
+        self.execute(&Script::parse(source)?, true, limits)
     }
 
-    /// Reads a script file from `path` and runs it with inherited stdio.
+    /// Runs an already parsed script, inheriting unredirected standard streams.
     ///
     /// # Errors
+    /// Returns execution errors, including budget exhaustion.
+    pub fn run_parsed(&self, script: &Script) -> Result<ScriptOutput, Error> {
+        self.execute(script, false, self.limits())
+    }
+
+    /// Captures the unredirected output of an already parsed script, using EOF for stdin.
     ///
-    /// Returns [`Error::Io`] if the file cannot be read, or any error from [`Runner::run`].
+    /// # Errors
+    /// Returns execution errors, including budget exhaustion.
+    pub fn output_parsed(&self, script: &Script) -> Result<ScriptOutput, Error> {
+        self.execute(script, true, self.limits())
+    }
+
+    /// Reads source relative to the host working directory and runs it with inherited stdio.
+    ///
+    /// # Errors
+    /// Returns file, parse or execution errors.
     pub fn run_file(&self, path: impl AsRef<Path>) -> Result<ScriptOutput, Error> {
-        let source = read_script_file(path.as_ref())?;
-        self.run(&source)
+        self.execute_file(path.as_ref(), false)
     }
 
-    /// Reads a script file from `path` and runs it while capturing stdout and stderr.
+    /// Reads source relative to the host working directory and captures the script's output.
     ///
     /// # Errors
-    ///
-    /// Returns [`Error::Io`] if the file cannot be read, or any error from [`Runner::output`].
+    /// Returns file, parse or execution errors.
     pub fn output_file(&self, path: impl AsRef<Path>) -> Result<ScriptOutput, Error> {
-        let source = read_script_file(path.as_ref())?;
-        self.output(&source)
+        self.execute_file(path.as_ref(), true)
     }
 
-    /// Runs `text` as a file when [`Runner::is_script_file`] is true, or as inline source
-    /// otherwise, inheriting stdio.
+    /// Runs `text` as either source or a file, inheriting standard streams.
     ///
     /// # Errors
-    ///
-    /// Returns any file I/O, template, parse, or execution error.
+    /// Returns file, parse or execution errors.
     pub fn run_script(&self, text: &str) -> Result<ScriptOutput, Error> {
         if self.is_script_file(text) {
             self.run_file(text.trim())
@@ -348,12 +331,10 @@ impl Runner {
         }
     }
 
-    /// Runs `text` as a file when [`Runner::is_script_file`] is true, or as inline source
-    /// otherwise, capturing stdout and stderr.
+    /// Runs `text` as either source or a file, capturing standard output and error.
     ///
     /// # Errors
-    ///
-    /// Returns any file I/O, template, parse, or execution error.
+    /// Returns file, parse or execution errors.
     pub fn output_script(&self, text: &str) -> Result<ScriptOutput, Error> {
         if self.is_script_file(text) {
             self.output_file(text.trim())
@@ -362,1508 +343,1260 @@ impl Runner {
         }
     }
 
-    fn resolved_cwd(&self) -> Result<PathBuf, Error> {
-        match &self.cwd {
-            Some(dir) => Ok(dir.clone()),
-            None => std::env::current_dir().map_err(|source| Error::Io { path: None, source }),
-        }
+    fn limits(&self) -> Arc<Limits> {
+        Arc::new(Limits::new(self.timeout, self.max_loop_iterations))
     }
 
-    fn execute(&self, source: &str, capture: bool) -> Result<ScriptOutput, Error> {
-        let cwd = self.resolved_cwd()?;
-        let rendered: Cow<'_, str> = if self.templates && source.contains("{{") {
-            Cow::Owned(render_template(
-                source, &self.env, &cwd, &self.args, &self.data,
-            )?)
-        } else {
-            Cow::Borrowed(source)
-        };
-        let script = Script::parse(&rendered)?;
+    fn execute_file(&self, path: &Path, capture: bool) -> Result<ScriptOutput, Error> {
+        let limits = self.limits();
+        let source = read_text(path, crate::lexer::MAX_SOURCE_BYTES, &limits)?;
+        self.execute(&Script::parse(&source)?, capture, limits)
+    }
 
-        let mut state = ExecState {
-            env: Rc::new(RefCell::new(self.env.clone())),
+    fn execute(
+        &self,
+        script: &Script,
+        capture: bool,
+        limits: Arc<Limits>,
+    ) -> Result<ScriptOutput, Error> {
+        limits.check()?;
+        let process_cwd = std::env::current_dir().map_err(io_error)?;
+        let cwd = self
+            .cwd
+            .as_ref()
+            .map_or_else(|| process_cwd.clone(), |cwd| process_cwd.join(cwd))
+            .canonicalize()
+            .map_err(io_error)?;
+        if !cwd.is_dir() {
+            return Err(builtin_error("cwd", "working directory is not a directory"));
+        }
+        let mut env = self.env.clone();
+        env_insert(&mut env, "PWD".into(), cwd.to_string_lossy().into_owned());
+        let (input, out, err) = if capture {
+            (
+                Input::Null,
+                Sink::capture(self.max_output_bytes, false),
+                Sink::capture(self.max_output_bytes, false),
+            )
+        } else {
+            (Input::Inherit, Sink::Stdout, Sink::Stderr)
+        };
+        let mut state = State {
+            env: RefCell::new(Arc::new(env)),
             cwd,
             dir_stack: Vec::new(),
             old_cwd: None,
-            args: self.args.clone(),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            capture_stdout: capture,
-            capture_stderr: capture,
-            max_output_bytes: self.max_output_bytes,
+            args: &self.args,
+            routes: Routes { input, out, err },
+            limits,
             fail_fast: self.fail_fast,
-            stdin_bytes: None,
-            exited: None,
-            breaking: false,
-            last_subst_code: Cell::new(None),
-            depth: 0,
+            policy: StopPolicy::Normal,
+            flow: Flow::None,
+            last_subst: Cell::new(None),
         };
-        state.set_exit_code(0);
-
-        let code = state.run_script(&script)?;
-        let env =
-            Rc::try_unwrap(state.env).map_or_else(|rc| rc.borrow().clone(), RefCell::into_inner);
+        state.set_code(0);
+        let code = state.run_script(script)?;
         Ok(ScriptOutput {
-            code: state.exited.unwrap_or(code),
-            stdout: state.stdout,
-            stderr: state.stderr,
-            env,
+            code,
+            stdout: state.routes.out.take()?,
+            stderr: state.routes.err.take()?,
+            env: Arc::unwrap_or_clone(state.env.into_inner()),
         })
     }
 }
 
-// The capture and control-flow flags are independent toggles, not states of one machine.
-#[allow(clippy::struct_excessive_bools)]
-struct ExecState {
-    env: Rc<RefCell<BTreeMap<String, String>>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopPolicy {
+    Normal,
+    Trap,
+    Ignore,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    None,
+    Exit,
+    Break,
+    Continue,
+}
+
+struct State<'a> {
+    env: RefCell<Arc<Env>>,
     cwd: PathBuf,
     dir_stack: Vec<PathBuf>,
     old_cwd: Option<PathBuf>,
-    args: Vec<String>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    capture_stdout: bool,
-    capture_stderr: bool,
-    max_output_bytes: Option<usize>,
+    args: &'a [String],
+    routes: Routes,
+    limits: Arc<Limits>,
     fail_fast: bool,
-    stdin_bytes: Option<Vec<u8>>,
-    exited: Option<i32>,
-    breaking: bool,
-    last_subst_code: Cell<Option<i32>>,
-    depth: usize,
+    policy: StopPolicy,
+    flow: Flow,
+    last_subst: Cell<Option<i32>>,
 }
 
-impl ExecState {
-    fn check_depth(&self) -> Result<(), Error> {
-        if self.depth >= MAX_NESTING_DEPTH {
-            return Err(Error::Builtin {
-                name: "script".to_owned(),
-                message: format!("maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"),
-            });
-        }
-        Ok(())
-    }
-
-    fn fork_subshell(
-        &self,
-        capture_stdout: bool,
-        capture_stderr: bool,
-        stdin_bytes: Option<Vec<u8>>,
-        depth: usize,
-    ) -> Self {
+impl State<'_> {
+    fn fork(&self, routes: Routes) -> Self {
         Self {
-            env: Rc::new(RefCell::new(self.env.borrow().clone())),
+            env: self.env.clone(),
             cwd: self.cwd.clone(),
             dir_stack: self.dir_stack.clone(),
             old_cwd: self.old_cwd.clone(),
-            args: self.args.clone(),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            capture_stdout,
-            capture_stderr,
-            max_output_bytes: self.max_output_bytes,
+            args: self.args,
+            routes,
+            limits: Arc::clone(&self.limits),
             fail_fast: self.fail_fast,
-            stdin_bytes,
-            exited: None,
-            breaking: false,
-            last_subst_code: Cell::new(None),
-            depth,
+            policy: self.policy,
+            flow: Flow::None,
+            last_subst: Cell::new(None),
         }
     }
 
-    fn set_exit_code(&self, code: i32) {
-        env_insert(
-            &mut self.env.borrow_mut(),
-            "EXIT_CODE".to_owned(),
-            code.to_string(),
-        );
+    fn set_code(&self, code: i32) {
+        self.update_env(|env| env_insert(env, "EXIT_CODE".into(), code.to_string()));
+    }
+
+    fn update_env<T>(&self, f: impl FnOnce(&mut Env) -> T) -> T {
+        f(Arc::make_mut(&mut self.env.borrow_mut()))
+    }
+
+    fn set_env(&self, key: String, val: Option<String>) -> Result<(), Error> {
+        validate_key(&key)?;
+        self.update_env(|env| write_env(env, key, val))
+    }
+
+    fn stops_on(&self, code: i32) -> bool {
+        code != 0
+            && match self.policy {
+                StopPolicy::Normal => self.fail_fast,
+                StopPolicy::Trap => true,
+                StopPolicy::Ignore => false,
+            }
     }
 
     fn run_script(&mut self, script: &Script) -> Result<i32, Error> {
-        let mut last_code = 0;
+        let mut code = 0;
         for list in &script.statements {
-            last_code = self.run_list(list)?;
-            self.set_exit_code(last_code);
-            if self.exited.is_some() || self.breaking || (self.fail_fast && last_code != 0) {
+            self.limits.check()?;
+            code = self.run_list(list)?;
+            if self.flow != Flow::None || self.stops_on(code) {
                 break;
             }
         }
-        Ok(self.exited.unwrap_or(last_code))
+        self.limits.check()?;
+        Ok(code)
     }
 
     fn run_list(&mut self, list: &List) -> Result<i32, Error> {
         let mut code = self.run_pipeline(&list.first)?;
-        self.set_exit_code(code);
-        if self.exited.is_some() || self.breaking {
-            return Ok(code);
-        }
+        self.set_code(code);
         for (op, pipeline) in &list.rest {
-            let should_run = match op {
-                ListOp::And => code == 0,
-                ListOp::Or => code != 0,
-            };
-            if should_run {
+            if self.flow != Flow::None {
+                break;
+            }
+            if (code == 0) == (*op == ListOp::And) {
                 code = self.run_pipeline(pipeline)?;
-                self.set_exit_code(code);
-                if self.exited.is_some() || self.breaking {
-                    return Ok(code);
-                }
+                self.set_code(code);
             }
         }
         Ok(code)
     }
 
     fn run_pipeline(&mut self, pipeline: &Pipeline) -> Result<i32, Error> {
-        if pipeline.stages.len() == 1 {
-            return self.run_node(&pipeline.stages[0]);
-        }
-
-        // Fast path: when every stage is an external command with a static command name, wire
-        // them through `neotales_exec::Pipeline` so all stages run concurrently without pipe
-        // buffering limits.
-        let external = try_as_external_commands(&pipeline.stages, &self.env.borrow(), &self.cwd);
-        if let Some(commands) = external {
-            return self.run_external_pipeline(&commands);
-        }
-
-        // Mixed pipeline (contains a group `( ... )`, `if`, or builtin stage): run stage by stage.
-        let mut next_stdin = self.stdin_bytes.take();
-        let mut last_code = 0;
-        let last_idx = pipeline.stages.len() - 1;
-
-        for (index, stage) in pipeline.stages.iter().enumerate() {
-            let is_last = index == last_idx;
-            let mut sub = Self {
-                env: Rc::clone(&self.env),
-                cwd: self.cwd.clone(),
-                dir_stack: self.dir_stack.clone(),
-                old_cwd: self.old_cwd.clone(),
-                args: self.args.clone(),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                capture_stdout: !is_last || self.capture_stdout,
-                capture_stderr: self.capture_stderr,
-                max_output_bytes: self.max_output_bytes,
-                fail_fast: self.fail_fast,
-                stdin_bytes: next_stdin.take(),
-                exited: None,
-                breaking: false,
-                last_subst_code: Cell::new(None),
-                depth: self.depth + 1,
-            };
-            last_code = sub.run_node(stage)?;
-            self.cwd = sub.cwd;
-            self.dir_stack = sub.dir_stack;
-            self.old_cwd = sub.old_cwd;
-            append_output(&mut self.stderr, sub.stderr, self.max_output_bytes);
-            if is_last {
-                append_output(&mut self.stdout, sub.stdout, self.max_output_bytes);
-            } else {
-                next_stdin = Some(sub.stdout);
-            }
-            if let Some(code) = sub.exited {
-                self.exited = Some(code);
-                last_code = code;
-                break;
-            }
-            if sub.breaking {
-                self.breaking = true;
-                break;
-            }
-        }
-
-        Ok(last_code)
+        self.limits.check()?;
+        let code = match pipeline.stages.as_slice() {
+            [] => 0,
+            [node] => self.run_node(node)?,
+            stages => self.run_stages(stages)?,
+        };
+        Ok(if pipeline.negated && self.flow == Flow::None {
+            i32::from(code == 0)
+        } else {
+            code
+        })
     }
 
-    fn run_external_pipeline(&mut self, exprs: &[&CommandExpr]) -> Result<i32, Error> {
-        let mut writers = WriterGuard::default();
-        let mut built: Vec<Command> = Vec::with_capacity(exprs.len());
-        let last_idx = exprs.len() - 1;
-
-        for (index, expr) in exprs.iter().enumerate() {
-            let is_first = index == 0;
-            let is_last = index == last_idx;
-            let piped_in = if is_first {
-                self.stdin_bytes.take()
-            } else {
-                None
-            };
-            let program = self.expand_word(&expr.words[0])?;
-            let item = self.build_external_command(
-                &program,
-                &expr.words[1..],
-                &expr.redirects,
-                is_first,
-                is_last,
-                piped_in,
-                &mut writers,
-            )?;
-            built.push(item.command);
+    fn run_stages(&self, stages: &[Node]) -> Result<i32, Error> {
+        if stages.len() > MAX_STAGE_COUNT {
+            return Err(builtin_error("pipeline", "too many stages"));
         }
-
-        let mut iter = built.into_iter();
-        let first = iter.next().expect("pipeline has at least one stage");
-        let mut exec_pipe = first.pipe(iter.next().expect("pipeline has at least two stages"));
-        for next in iter {
-            exec_pipe = exec_pipe.pipe(next);
-        }
-        if let Some(limit) = self.max_output_bytes {
-            exec_pipe = exec_pipe.max_output_bytes(limit);
-        }
-
-        let result = exec_pipe.exec();
-        writers.join_all();
-        let output = match result {
-            Ok(output) => output,
-            Err(error) => {
-                if let Some(code) = unstartable_program_code(&error) {
-                    self.report_start_failure(&error);
-                    return Ok(code);
+        thread::scope(|scope| {
+            let mut jobs = Vec::with_capacity(stages.len());
+            let mut input = self.routes.input.clone();
+            for (index, node) in stages.iter().enumerate() {
+                let final_stage = index + 1 == stages.len();
+                let (out, next_input) = if final_stage {
+                    (self.routes.out.clone(), Input::Null)
+                } else {
+                    let (reader, writer) = io::pipe().map_err(io_error)?;
+                    (Sink::Pipe(Arc::new(writer)), Input::Pipe(Arc::new(reader)))
+                };
+                let mut stage = self.fork(Routes {
+                    input,
+                    out,
+                    err: self.routes.err.clone(),
+                });
+                input = next_input;
+                jobs.push(
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let result = stage.run_node(node);
+                            if !final_stage && result.as_ref().is_err_and(pipe_closed) {
+                                Ok(1)
+                            } else {
+                                result
+                            }
+                        })
+                        .map_err(io_error)?,
+                );
+            }
+            drop(input);
+            let mut last = Ok(0);
+            for job in jobs {
+                let result = job
+                    .join()
+                    .unwrap_or_else(|_| Err(io_error(io::Error::other("pipeline stage failed"))));
+                if last.is_ok() {
+                    last = result;
                 }
-                return Err(Error::Exec(error));
             }
-        };
-
-        if self.capture_stdout {
-            append_output(&mut self.stdout, output.stdout, self.max_output_bytes);
-        }
-        if self.capture_stderr {
-            for stage in output.stages {
-                append_output(&mut self.stderr, stage.stderr, self.max_output_bytes);
-            }
-        }
-        Ok(output.code)
+            last
+        })
     }
 
     fn run_node(&mut self, node: &Node) -> Result<i32, Error> {
+        self.limits.check()?;
         match node {
             Node::Command(expr) => self.run_command(expr),
-            Node::Group { script, redirects } => self.run_group(script, redirects),
-            Node::If(if_expr) => self.run_if(if_expr),
-            Node::Try(try_expr) => self.run_try(try_expr),
-            Node::Switch(switch_expr) => self.run_switch(switch_expr),
+            Node::Group { script, redirects } => {
+                let routes = self.open_routes(redirects)?;
+                self.fork(routes).run_script(script)
+            }
+            Node::If(expr) => self.with_routes(&expr.redirects, |state| state.run_if(expr)),
+            Node::Try(expr) => self.with_routes(&expr.redirects, |state| state.run_try(expr)),
+            Node::Switch(expr) => self.with_routes(&expr.redirects, |state| state.run_switch(expr)),
+            Node::For(expr) => self.with_routes(&expr.redirects, |state| state.run_for(expr)),
+            Node::While(expr) => self.with_routes(&expr.redirects, |state| state.run_while(expr)),
             Node::Break => {
-                self.breaking = true;
+                self.flow = Flow::Break;
+                Ok(0)
+            }
+            Node::Continue => {
+                self.flow = Flow::Continue;
                 Ok(0)
             }
         }
     }
 
-    fn run_switch(&mut self, switch_expr: &SwitchExpr) -> Result<i32, Error> {
-        self.check_depth()?;
-
-        if switch_expr.redirects.is_empty() {
-            self.depth += 1;
-            let result = self.run_switch_arms(switch_expr);
-            self.depth -= 1;
-            return result;
+    fn with_routes<T>(
+        &mut self,
+        redirects: &[Redirect],
+        run: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if redirects.is_empty() {
+            return run(self);
         }
-
-        let io = self.collect_block_redirects(&switch_expr.redirects)?;
-        let capture_stdout = self.capture_stdout || !io.stdout_targets.is_empty();
-        let capture_stderr = self.capture_stderr || !io.stderr_targets.is_empty();
-        let mut sub = Self {
-            env: Rc::clone(&self.env),
-            cwd: self.cwd.clone(),
-            dir_stack: self.dir_stack.clone(),
-            old_cwd: self.old_cwd.clone(),
-            args: self.args.clone(),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            capture_stdout,
-            capture_stderr,
-            max_output_bytes: self.max_output_bytes,
-            fail_fast: self.fail_fast,
-            stdin_bytes: io.stdin_data,
-            exited: None,
-            breaking: false,
-            last_subst_code: Cell::new(None),
-            depth: self.depth + 1,
-        };
-        let code = sub.run_switch_arms(switch_expr)?;
-        self.cwd = sub.cwd;
-        self.dir_stack = sub.dir_stack;
-        self.old_cwd = sub.old_cwd;
-        self.exited = sub.exited;
-        self.breaking = sub.breaking;
-        self.flush_block_outputs(
-            &io.stdout_targets,
-            &io.stderr_targets,
-            sub.stdout,
-            sub.stderr,
-        )?;
-        Ok(code)
+        let routes = self.open_routes(redirects)?;
+        let saved = std::mem::replace(&mut self.routes, routes);
+        let result = run(self);
+        self.routes = saved;
+        result
     }
 
-    /// Expands the switch subject once, then runs the matching arm and any arms it falls through
-    /// into. `break` only stops this switch; it is cleared before control returns.
-    fn run_switch_arms(&mut self, switch_expr: &SwitchExpr) -> Result<i32, Error> {
-        let subject = self.expand_word(&switch_expr.subject)?;
-        let mut matched = None;
-        'arms: for (index, arm) in switch_expr.arms.iter().enumerate() {
+    fn run_if(&mut self, expr: &IfExpr) -> Result<i32, Error> {
+        for branch in &expr.branches {
+            let (matched, code) = self.predicate(&branch.condition)?;
+            if self.flow != Flow::None {
+                return Ok(code);
+            }
+            if matched {
+                return self.run_script(&branch.body);
+            }
+        }
+        expr.else_branch
+            .as_ref()
+            .map_or(Ok(0), |body| self.run_script(body))
+    }
+
+    fn run_try(&mut self, expr: &TryExpr) -> Result<i32, Error> {
+        let saved = std::mem::replace(&mut self.policy, StopPolicy::Trap);
+        let result = self.run_script(&expr.body);
+        self.policy = saved;
+        let code = result?;
+        if code == 0 || self.flow != Flow::None {
+            return Ok(code);
+        }
+        expr.catches
+            .iter()
+            .find(|arm| arm.codes.is_empty() || arm.codes.contains(&code))
+            .map_or(Ok(code), |arm| self.run_script(&arm.body))
+    }
+
+    fn run_switch(&mut self, expr: &SwitchExpr) -> Result<i32, Error> {
+        let subject = self.expand_word(&expr.subject, &self.routes)?;
+        let mut first = None;
+        'arms: for (index, arm) in expr.arms.iter().enumerate() {
             if arm.is_default {
-                continue;
+                first = Some(index);
             }
             for label in &arm.labels {
-                if self.expand_word(label)? == subject {
-                    matched = Some(index);
+                if self.expand_word(label, &self.routes)? == subject {
+                    first = Some(index);
                     break 'arms;
                 }
             }
         }
-        let Some(first) =
-            matched.or_else(|| switch_expr.arms.iter().position(|arm| arm.is_default))
-        else {
-            return Ok(0);
-        };
+        let Some(first) = first else { return Ok(0) };
+        let mut code = 0;
+        for arm in &expr.arms[first..] {
+            code = self.run_script(&arm.body)?;
+            if self.flow == Flow::Break {
+                self.flow = Flow::None;
+                break;
+            }
+            if self.flow != Flow::None || !arm.fallthrough || self.stops_on(code) {
+                break;
+            }
+        }
+        Ok(code)
+    }
 
-        let mut index = first;
-        let mut status = 0;
+    fn run_for(&mut self, expr: &ForExpr) -> Result<i32, Error> {
+        validate_key(&expr.name)?;
+        let old = env_get(&self.env.borrow(), &expr.name).cloned();
+        let result = self.run_for_source(expr);
+        self.set_env(expr.name.clone(), old)?;
+        result
+    }
+
+    fn run_for_source(&mut self, expr: &ForExpr) -> Result<i32, Error> {
+        match &expr.source {
+            ForSource::Words(words) => {
+                let items = self.expand_words(words, &self.routes)?;
+                self.for_items(expr, items)
+            }
+            ForSource::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                if *inclusive {
+                    self.for_items(expr, (*start..=*end).map(|i| i.to_string()))
+                } else {
+                    self.for_items(expr, (*start..*end).map(|i| i.to_string()))
+                }
+            }
+            ForSource::LinesCommand(script) => {
+                let bytes = self.substitute(script, &self.routes)?.1;
+                self.for_items(expr, split_lines(&bytes))
+            }
+            ForSource::LinesFile(word) => {
+                let input = self.open_input(word, &self.routes)?;
+                let bytes = read_bounded(
+                    input.reader(&self.limits)?,
+                    INTERMEDIATE_LIMIT,
+                    &self.limits,
+                )?;
+                self.for_items(expr, split_lines(&bytes))
+            }
+            ForSource::Glob(word) => {
+                let pattern = self.expand_word(word, &self.routes)?;
+                let paths = glob_paths(&self.cwd, &pattern, &self.limits)?;
+                self.for_items(expr, paths)
+            }
+        }
+    }
+
+    fn for_items(
+        &mut self,
+        expr: &ForExpr,
+        items: impl IntoIterator<Item = String>,
+    ) -> Result<i32, Error> {
+        let mut code = 0;
+        for value in items {
+            self.limits.enter_loop()?;
+            self.set_env(expr.name.clone(), Some(value))?;
+            code = self.run_script(&expr.body)?;
+            if !self.loop_next(code) {
+                break;
+            }
+        }
+        Ok(code)
+    }
+
+    fn run_while(&mut self, expr: &WhileExpr) -> Result<i32, Error> {
+        let mut last = 0;
         loop {
-            let arm = &switch_expr.arms[index];
-            self.breaking = false;
-            for list in &arm.body.statements {
-                let code = self.run_list(list)?;
-                if self.breaking || self.exited.is_some() {
-                    break;
-                }
-                status = code;
-                self.set_exit_code(status);
-                if self.fail_fast && status != 0 {
-                    break;
-                }
+            let (matched, code) = self.predicate(&expr.condition)?;
+            if self.flow != Flow::None {
+                return Ok(code);
             }
-
-            let broke = self.breaking;
-            self.breaking = false;
-            if self.exited.is_some() || broke {
-                break;
+            if !matched {
+                return Ok(last);
             }
-            if arm.fallthrough && index + 1 < switch_expr.arms.len() {
-                index += 1;
-                continue;
+            self.limits.enter_loop()?;
+            last = self.run_script(&expr.body)?;
+            if !self.loop_next(last) {
+                return Ok(last);
             }
-            break;
-        }
-
-        Ok(status)
-    }
-
-    fn run_try(&mut self, try_expr: &TryExpr) -> Result<i32, Error> {
-        self.check_depth()?;
-
-        if try_expr.redirects.is_empty() {
-            self.depth += 1;
-            let result = self.run_try_bodies(try_expr);
-            self.depth -= 1;
-            return result;
-        }
-
-        let io = self.collect_block_redirects(&try_expr.redirects)?;
-        let capture_stdout = self.capture_stdout || !io.stdout_targets.is_empty();
-        let capture_stderr = self.capture_stderr || !io.stderr_targets.is_empty();
-        let mut sub = Self {
-            env: Rc::clone(&self.env),
-            cwd: self.cwd.clone(),
-            dir_stack: self.dir_stack.clone(),
-            old_cwd: self.old_cwd.clone(),
-            args: self.args.clone(),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            capture_stdout,
-            capture_stderr,
-            max_output_bytes: self.max_output_bytes,
-            fail_fast: self.fail_fast,
-            stdin_bytes: io.stdin_data,
-            exited: None,
-            breaking: false,
-            last_subst_code: Cell::new(None),
-            depth: self.depth + 1,
-        };
-        let code = sub.run_try_bodies(try_expr)?;
-        self.cwd = sub.cwd;
-        self.dir_stack = sub.dir_stack;
-        self.old_cwd = sub.old_cwd;
-        self.exited = sub.exited;
-        self.breaking = sub.breaking;
-        self.flush_block_outputs(
-            &io.stdout_targets,
-            &io.stderr_targets,
-            sub.stdout,
-            sub.stderr,
-        )?;
-        Ok(code)
-    }
-
-    /// Runs the `try` body, stopping at the first statement that fails, then the first matching
-    /// catch arm. A hard error (`Err`) or an explicit `exit` is never converted into a catch.
-    fn run_try_bodies(&mut self, try_expr: &TryExpr) -> Result<i32, Error> {
-        let saved_fail_fast = self.fail_fast;
-        self.fail_fast = true;
-        let body = self.run_script(&try_expr.body);
-        self.fail_fast = saved_fail_fast;
-        let body_code = body?;
-
-        if self.exited.is_some() || self.breaking || body_code == 0 {
-            return Ok(body_code);
-        }
-
-        let arm = try_expr
-            .catches
-            .iter()
-            .find(|arm| arm.codes.is_empty() || arm.codes.contains(&body_code));
-        match arm {
-            Some(arm) => self.run_script(&arm.body),
-            None => Ok(body_code),
         }
     }
 
-    fn run_if(&mut self, if_expr: &IfExpr) -> Result<i32, Error> {
-        self.check_depth()?;
-        let mut chosen: Option<&Script> = None;
-        for branch in &if_expr.branches {
-            if self.eval_condition(&branch.condition)? {
-                chosen = Some(&branch.body);
-                break;
+    fn loop_next(&mut self, code: i32) -> bool {
+        match self.flow {
+            Flow::None => !self.stops_on(code),
+            Flow::Exit => false,
+            Flow::Break | Flow::Continue => {
+                let again = self.flow == Flow::Continue;
+                self.flow = Flow::None;
+                again
             }
         }
-        if chosen.is_none() {
-            chosen = if_expr.else_branch.as_ref();
-        }
-        let Some(body) = chosen else {
-            return Ok(0);
-        };
-
-        if if_expr.redirects.is_empty() {
-            self.depth += 1;
-            let res = self.run_script(body);
-            self.depth -= 1;
-            return res;
-        }
-
-        let io = self.collect_block_redirects(&if_expr.redirects)?;
-        let capture_stdout = self.capture_stdout || !io.stdout_targets.is_empty();
-        let capture_stderr = self.capture_stderr || !io.stderr_targets.is_empty();
-        let mut sub = Self {
-            env: Rc::clone(&self.env),
-            cwd: self.cwd.clone(),
-            dir_stack: self.dir_stack.clone(),
-            old_cwd: self.old_cwd.clone(),
-            args: self.args.clone(),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            capture_stdout,
-            capture_stderr,
-            max_output_bytes: self.max_output_bytes,
-            fail_fast: self.fail_fast,
-            stdin_bytes: io.stdin_data,
-            exited: None,
-            breaking: false,
-            last_subst_code: Cell::new(None),
-            depth: self.depth + 1,
-        };
-        let code = sub.run_script(body)?;
-        self.cwd = sub.cwd;
-        self.dir_stack = sub.dir_stack;
-        self.old_cwd = sub.old_cwd;
-        self.exited = sub.exited;
-        self.breaking = sub.breaking;
-        self.flush_block_outputs(
-            &io.stdout_targets,
-            &io.stderr_targets,
-            sub.stdout,
-            sub.stderr,
-        )?;
-        Ok(code)
     }
 
-    fn eval_condition(&mut self, condition: &Condition) -> Result<bool, Error> {
-        self.check_depth()?;
-        match condition {
-            Condition::Bool(value) => Ok(*value),
+    fn predicate(&mut self, condition: &Condition) -> Result<(bool, i32), Error> {
+        let before = std::mem::replace(&mut self.policy, StopPolicy::Ignore);
+        let result = self.eval_condition(condition);
+        self.policy = before;
+        result
+    }
+
+    fn eval_condition(&mut self, expr: &Condition) -> Result<(bool, i32), Error> {
+        self.limits.check()?;
+        let yes = match expr {
+            Condition::Bool(value) => *value,
             Condition::Not(inner) => {
-                self.depth += 1;
-                let res = self.eval_condition(inner);
-                self.depth -= 1;
-                Ok(!res?)
+                let result = self.eval_condition(inner)?;
+                if self.flow != Flow::None {
+                    return Ok(result);
+                }
+                !result.0
             }
             Condition::And(left, right) => {
-                self.depth += 1;
-                let left_res = self.eval_condition(left);
-                let ok = match left_res {
-                    Ok(true) => self.eval_condition(right),
-                    other => other,
-                };
-                self.depth -= 1;
-                ok
+                let left = self.eval_condition(left)?;
+                if self.flow != Flow::None || !left.0 {
+                    return Ok(left);
+                }
+                return self.eval_condition(right);
             }
             Condition::Or(left, right) => {
-                self.depth += 1;
-                let left_res = self.eval_condition(left);
-                let ok = match left_res {
-                    Ok(false) => self.eval_condition(right),
-                    other => other,
-                };
-                self.depth -= 1;
-                ok
+                let left = self.eval_condition(left)?;
+                if self.flow != Flow::None || left.0 {
+                    return Ok(left);
+                }
+                return self.eval_condition(right);
             }
             Condition::Test { op, operand } => {
-                let value = self.expand_word(operand)?;
-                Ok(match op {
-                    TestOp::Exists => self.resolve_path(&value).exists(),
-                    TestOp::File => self.resolve_path(&value).is_file(),
-                    TestOp::Dir => self.resolve_path(&value).is_dir(),
+                let value = self.expand_word(operand, &self.routes)?;
+                match op {
                     TestOp::Empty => value.is_empty(),
                     TestOp::NonEmpty => !value.is_empty(),
-                })
+                    other => self.file_test(*other, &self.path(&value)),
+                }
             }
             Condition::Compare { left, op, right } => {
-                let left_val = self.expand_word(left)?;
-                let right_val = self.expand_word(right)?;
-                Ok(compare_values(&left_val, *op, &right_val))
+                let left = self.expand_word(left, &self.routes)?;
+                let right = self.expand_word(right, &self.routes)?;
+                compare_values(&left, *op, &right)
             }
             Condition::Command(pipeline) => {
                 let code = self.run_pipeline(pipeline)?;
-                Ok(code == 0)
+                self.set_code(code);
+                return Ok((code == 0, code));
             }
+        };
+        Ok((yes, i32::from(!yes)))
+    }
+
+    fn file_test(&self, op: TestOp, path: &Path) -> bool {
+        match op {
+            TestOp::Exists => path.exists(),
+            TestOp::File => path.is_file(),
+            TestOp::Dir => path.is_dir(),
+            TestOp::NonEmptyFile => path.metadata().is_ok_and(|m| m.is_file() && m.len() != 0),
+            TestOp::Symlink => path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink()),
+            TestOp::Executable => executable_test(path, &self.env.borrow()),
+            TestOp::Empty | TestOp::NonEmpty => unreachable!("string test"),
         }
     }
 
-    fn run_group(&mut self, script: &Script, redirects: &[Redirect]) -> Result<i32, Error> {
-        self.check_depth()?;
-        let io = self.collect_block_redirects(redirects)?;
-        let capture_stdout = self.capture_stdout || !io.stdout_targets.is_empty();
-        let capture_stderr = self.capture_stderr || !io.stderr_targets.is_empty();
-        let mut sub = self.fork_subshell(
-            capture_stdout,
-            capture_stderr,
-            io.stdin_data,
-            self.depth + 1,
-        );
-        let code = sub.run_script(script)?;
-
-        self.flush_block_outputs(
-            &io.stdout_targets,
-            &io.stderr_targets,
-            sub.stdout,
-            sub.stderr,
-        )?;
-        Ok(code)
+    fn path(&self, raw: &str) -> PathBuf {
+        self.cwd.join(raw)
     }
 
-    fn collect_block_redirects(&mut self, redirects: &[Redirect]) -> Result<BlockRedirects, Error> {
-        let mut stdin_data = self.stdin_bytes.take();
-        let mut stdout_targets: Vec<(PathBuf, bool)> = Vec::new();
-        let mut stderr_targets: Vec<(PathBuf, bool)> = Vec::new();
+    fn open_input(&self, word: &Word, routes: &Routes) -> Result<Input, Error> {
+        let raw = self.expand_word(word, routes)?;
+        if raw == "/dev/null" {
+            Ok(Input::Null)
+        } else {
+            let file = File::open(self.path(&raw)).map_err(io_error)?;
+            Ok(Input::File(Arc::new(file)))
+        }
+    }
 
+    fn open_sink(&self, word: &Word, append: bool, routes: &Routes) -> Result<Sink, Error> {
+        let raw = self.expand_word(word, routes)?;
+        if raw == "/dev/null" {
+            Ok(Sink::Null)
+        } else {
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(append)
+                .truncate(!append)
+                .open(self.path(&raw))
+                .map_err(io_error)?;
+            Ok(Sink::File(Arc::new(file)))
+        }
+    }
+
+    fn open_routes(&self, redirects: &[Redirect]) -> Result<Routes, Error> {
+        let mut routes = self.routes.clone();
         for redirect in redirects {
+            self.limits.check()?;
             match redirect {
-                Redirect::StdoutCreate(word) => {
-                    stdout_targets.push((self.resolve_redirect_path(word)?, false));
+                Redirect::StdoutCreate(word) | Redirect::StdoutAppend(word) => {
+                    routes.out = self.open_sink(
+                        word,
+                        matches!(redirect, Redirect::StdoutAppend(_)),
+                        &routes,
+                    )?;
                 }
-                Redirect::StdoutAppend(word) => {
-                    stdout_targets.push((self.resolve_redirect_path(word)?, true));
+                Redirect::StderrCreate(word) | Redirect::StderrAppend(word) => {
+                    routes.err = self.open_sink(
+                        word,
+                        matches!(redirect, Redirect::StderrAppend(_)),
+                        &routes,
+                    )?;
                 }
-                Redirect::StderrCreate(word) => {
-                    stderr_targets.push((self.resolve_redirect_path(word)?, false));
+                Redirect::BothCreate(word) | Redirect::BothAppend(word) => {
+                    let sink =
+                        self.open_sink(word, matches!(redirect, Redirect::BothAppend(_)), &routes)?;
+                    routes.out = sink.clone();
+                    routes.err = sink;
                 }
-                Redirect::StderrAppend(word) => {
-                    stderr_targets.push((self.resolve_redirect_path(word)?, true));
+                Redirect::StderrToStdout => routes.err = routes.out.clone(),
+                Redirect::StdinFile(word) => routes.input = self.open_input(word, &routes)?,
+                Redirect::StdinCommand(script) => {
+                    routes.input = Input::bytes(self.substitute(script, &routes)?.1)?;
                 }
-                Redirect::StdinFile(word) => {
-                    let path = self.resolve_redirect_path(word)?;
-                    let bytes = std::fs::read(&path).map_err(|source| Error::Io {
-                        path: Some(path),
-                        source,
-                    })?;
-                    stdin_data = Some(bytes);
-                }
-                Redirect::StdinCommand(inner) => {
-                    self.check_depth()?;
-                    let mut sub =
-                        self.fork_subshell(true, self.capture_stderr, None, self.depth + 1);
-                    let _ = sub.run_script(inner)?;
-                    append_output(&mut self.stderr, sub.stderr, self.max_output_bytes);
-                    stdin_data = Some(sub.stdout);
+                Redirect::HereString(word) | Redirect::HereDoc(word) => {
+                    let mut bytes = self.expand_word(word, &routes)?.into_bytes();
+                    if matches!(redirect, Redirect::HereString(_)) {
+                        bytes.push(b'\n');
+                    }
+                    routes.input = Input::bytes(bytes)?;
                 }
             }
         }
-
-        Ok(BlockRedirects {
-            stdin_data,
-            stdout_targets,
-            stderr_targets,
-        })
-    }
-
-    fn flush_block_outputs(
-        &mut self,
-        stdout_targets: &[(PathBuf, bool)],
-        stderr_targets: &[(PathBuf, bool)],
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-    ) -> Result<(), Error> {
-        if stdout_targets.is_empty() {
-            if self.capture_stdout {
-                append_output(&mut self.stdout, stdout, self.max_output_bytes);
-            } else if !stdout.is_empty() {
-                let _ = std::io::stdout().write_all(&stdout);
-            }
-        } else {
-            write_redirect_targets(stdout_targets, &stdout)?;
-        }
-
-        if stderr_targets.is_empty() {
-            if self.capture_stderr {
-                append_output(&mut self.stderr, stderr, self.max_output_bytes);
-            } else if !stderr.is_empty() {
-                let _ = std::io::stderr().write_all(&stderr);
-            }
-        } else {
-            write_redirect_targets(stderr_targets, &stderr)?;
-        }
-
-        Ok(())
+        Ok(routes)
     }
 
     fn run_command(&mut self, expr: &CommandExpr) -> Result<i32, Error> {
-        let assign_count = leading_assignment_count(&expr.words);
-        if assign_count > 0 {
-            if assign_count == expr.words.len() {
-                self.create_empty_redirect_targets(&expr.redirects)?;
-                self.last_subst_code.set(None);
-                for word in &expr.words {
-                    let (key, maybe_value) = self.split_and_expand_assignment(word)?;
-                    if let Some(value) = maybe_value {
-                        env_insert(&mut self.env.borrow_mut(), key, value);
+        self.last_subst.set(None);
+        let routes = self.open_routes(&expr.redirects)?;
+        let prefix = expr
+            .words
+            .iter()
+            .take_while(|word| word.is_assignment())
+            .count();
+        let mut restore = Vec::new();
+        let local = prefix < expr.words.len();
+        let result = (|| {
+            for word in &expr.words[..prefix] {
+                let (key, value) = self.assignment(word, &routes)?;
+                if local {
+                    restore.push((key.clone(), env_get(&self.env.borrow(), &key).cloned()));
+                }
+                self.set_env(key, value)?;
+            }
+            let rest = &expr.words[prefix..];
+            if rest.is_empty() {
+                return Ok(self.last_subst.take().unwrap_or(0));
+            }
+            if matches!(rest[0].parts.as_slice(), [WordPart::Expandable(name)] if name == "export")
+                && rest[0].unquoted
+            {
+                return self.export(&rest[1..], &routes);
+            }
+            let mut words = self.expand_words(rest, &routes)?.into_iter();
+            let Some(program) = words.next() else {
+                return Ok(0);
+            };
+            let args = words.as_slice();
+            if program == "export" {
+                for arg in args {
+                    let (key, value) = arg
+                        .split_once('=')
+                        .map_or((arg.as_str(), None), |(key, val)| {
+                            (key, Some(val.to_owned()))
+                        });
+                    validate_key(key)?;
+                    if value.is_some() {
+                        self.set_env(key.to_owned(), value)?;
                     }
                 }
-                return Ok(self.last_subst_code.take().unwrap_or(0));
+                return Ok(self.last_subst.take().unwrap_or(0));
             }
-
-            let stdin_bytes = self.stdin_bytes.take();
-            let mut sub = self.fork_subshell(
-                self.capture_stdout,
-                self.capture_stderr,
-                stdin_bytes,
-                self.depth + 1,
-            );
-            for word in &expr.words[..assign_count] {
-                let (key, maybe_value) = sub.split_and_expand_assignment(word)?;
-                if let Some(value) = maybe_value {
-                    env_insert(&mut sub.env.borrow_mut(), key, value);
-                }
+            if let Some(code) = self.run_builtin(&program, args, &routes)? {
+                return Ok(code);
             }
-            let rest_expr = CommandExpr {
-                words: expr.words[assign_count..].to_vec(),
-                redirects: expr.redirects.clone(),
-            };
-            let code = sub.run_command(&rest_expr)?;
-            self.cwd = sub.cwd;
-            self.dir_stack = sub.dir_stack;
-            self.old_cwd = sub.old_cwd;
-            self.exited = sub.exited;
-            self.breaking = sub.breaking;
-            append_output(&mut self.stdout, sub.stdout, self.max_output_bytes);
-            append_output(&mut self.stderr, sub.stderr, self.max_output_bytes);
-            return Ok(code);
-        }
-
-        let program = self.expand_word(&expr.words[0])?;
-        if is_builtin(&program) {
-            return self.run_builtin(&program, expr);
-        }
-        if is_fallback_builtin(&program)
-            && resolve_in_env_path(&program, &self.env.borrow(), &self.cwd).is_none()
-        {
-            return self.run_fallback_builtin(&program, expr);
-        }
-
-        let piped_in = self.stdin_bytes.take();
-        let mut writers = WriterGuard::default();
-        let mut built = self.build_external_command(
-            &program,
-            &expr.words[1..],
-            &expr.redirects,
-            true,
-            true,
-            piped_in,
-            &mut writers,
-        )?;
-        if let Some(limit) = self.max_output_bytes {
-            built.command = built.command.max_output_bytes(limit);
-        }
-
-        let result = built.command.exec();
-        writers.join_all();
-        let output = match result {
-            Ok(output) => output,
-            Err(error) => {
-                if let Some(code) = unstartable_program_code(&error) {
-                    self.report_start_failure(&error);
-                    return Ok(code);
-                }
-                return Err(Error::Exec(error));
+            let resolved = resolve_command(&program, &self.env.borrow(), &self.cwd);
+            match resolved {
+                Ok(path) => self.run_external(path, words, &routes),
+                Err(ResolveError::Missing) if is_fallback_builtin(&program) => run_fallback(
+                    &program,
+                    args,
+                    &self.cwd,
+                    &self.env.borrow(),
+                    &routes,
+                    &self.limits,
+                ),
+                Err(ResolveError::Missing) => start_failure(127, &routes),
+                Err(ResolveError::Denied) => start_failure(126, &routes),
+                Err(err) => Err(neotales_exec::Error::Lookup(err).into()),
             }
-        };
-
-        if self.capture_stdout && !built.has_stdout_redirect {
-            append_output(&mut self.stdout, output.stdout, self.max_output_bytes);
+        })();
+        for (key, val) in restore.into_iter().rev() {
+            // Invalid bindings were never installed.
+            if validate_key(&key).is_ok() {
+                self.set_env(key, val)?;
+            }
         }
-        if self.capture_stderr && !built.has_stderr_redirect {
-            append_output(&mut self.stderr, output.stderr, self.max_output_bytes);
-        }
-        Ok(output.code)
+        result
     }
 
-    /// Writes a program start failure to the script standard error, honouring output limits.
-    ///
-    /// The message is kept even when a `||` branch recovers from the failure, so a missing program
-    /// is still diagnosable.
-    fn report_start_failure(&mut self, error: &neotales_exec::Error) {
-        let mut message = error.to_string();
-        message.push('\n');
-        if self.capture_stderr {
-            append_output(
-                &mut self.stderr,
-                message.into_bytes(),
-                self.max_output_bytes,
-            );
-        } else {
-            let _ = std::io::stderr().write_all(message.as_bytes());
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_external_command(
-        &mut self,
-        program: &str,
-        arg_words: &[Word],
-        redirects: &[Redirect],
-        is_first_in_pipeline: bool,
-        capture_stdout_if_unredirected: bool,
-        piped_stdin: Option<Vec<u8>>,
-        writers: &mut WriterGuard,
-    ) -> Result<BuiltCommand, Error> {
-        let mut args = Vec::with_capacity(arg_words.len());
-        for word in arg_words {
-            args.push(self.expand_word(word)?);
-        }
-
-        let mut cmd = Command::new(program)
-            .args(args)
+    fn run_external(
+        &self,
+        path: PathBuf,
+        args: impl Iterator<Item = String>,
+        routes: &Routes,
+    ) -> Result<i32, Error> {
+        let mut command = Command::new_owned(path.into_os_string())
+            .ignore_defaults()
             .env_clear()
             .envs(self.env.borrow().iter())
-            .current_dir(&self.cwd);
+            .current_dir(&self.cwd)
+            .args_owned(args.map(Into::into))
+            .stdin(routes.input.stdio(&self.limits)?);
+        let out_policy = routes.out.capture_policy();
+        let err_policy = routes.err.capture_policy();
+        // The core supervisor has one capture policy per process. When the two
+        // descriptors are duplicated or have different policies, use a separate
+        // drainer for the exceptional sink to retain descriptor order and limits.
+        let merged = routes.out.same_capture(&routes.err);
+        let mut drains = Vec::new();
+        if merged {
+            let (writer, drain) = capture_pipe(routes.out.clone(), &self.limits)?;
+            command = command
+                .stdout(writer.try_clone().map_err(io_error)?)
+                .stderr(writer);
+            drains.push(drain);
+        } else {
+            command = command.stdout(stdout_stdio(&routes.out)?);
+            if matches!(routes.err, Sink::Stdout) {
+                command = command.stderr(routes.err.stdio()?);
+            } else if out_policy.is_some() && err_policy.is_some() && out_policy != err_policy {
+                let (writer, drain) = capture_pipe(routes.err.clone(), &self.limits)?;
+                command = command.stderr(writer);
+                drains.push(drain);
+            } else {
+                command = command.stderr(routes.err.stdio()?);
+            }
+            if let Some((Some(cap), hard)) = out_policy.or(err_policy) {
+                command = command.max_output_bytes(cap).fail_on_output_limit(hard);
+            }
+        }
+        if let Some(timeout) = self.limits.remaining()? {
+            command = command.timeout(timeout);
+        }
+        let output = command.output();
+        let mut drain_failure = None;
+        for drain in drains {
+            if let Err(err) = wait_drain(&drain, &self.limits) {
+                drain_failure = Some(err);
+            }
+        }
+        if let Some(err) = drain_failure {
+            return Err(err);
+        }
+        match output {
+            Ok(output) => {
+                routes.out.write(&output.stdout)?;
+                routes.err.write(&output.stderr)?;
+                Ok(output.code)
+            }
+            Err(neotales_exec::Error::TimedOut { .. }) => Err(Error::Timeout),
+            Err(neotales_exec::Error::OutputTooLarge { .. }) => Err(Error::IntermediateLimit),
+            Err(neotales_exec::Error::Terminated { status, .. })
+                if matches!(routes.out, Sink::Pipe(_)) =>
+            {
+                #[cfg(unix)]
+                let code = {
+                    use std::os::unix::process::ExitStatusExt as _;
+                    status.signal().map_or(1, |signal| 128 + signal)
+                };
+                #[cfg(not(unix))]
+                let code = status.code().unwrap_or(1);
+                Ok(code)
+            }
+            Err(neotales_exec::Error::Spawn { ref source, .. })
+                if could_not_start(source).is_some() =>
+            {
+                start_failure(could_not_start(source).unwrap_or(126), routes)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
 
-        let mut has_stdin_redirect = false;
-        let mut has_stdout_redirect = false;
-        let mut has_stderr_redirect = false;
+    fn run_builtin(
+        &mut self,
+        name: &str,
+        args: &[String],
+        routes: &Routes,
+    ) -> Result<Option<i32>, Error> {
+        let code = match name {
+            "true" => 0,
+            "false" => 1,
+            "exit" | "return" => {
+                let code = match args {
+                    [] if name == "exit" => env_get(&self.env.borrow(), "EXIT_CODE")
+                        .and_then(|status| status.parse().ok())
+                        .unwrap_or(0),
+                    [] => 0,
+                    [code] => code
+                        .trim()
+                        .parse()
+                        .map_err(|_| builtin_error(name, "invalid exit code"))?,
+                    _ => return Err(builtin_error(name, "expected at most one exit code")),
+                };
+                self.flow = Flow::Exit;
+                code
+            }
+            "set" => match args {
+                [flag] if flag == "-e" || flag == "+e" => {
+                    self.fail_fast = flag == "-e";
+                    0
+                }
+                _ => 1,
+            },
+            "shift" => {
+                let count = match args {
+                    [] => Some(1),
+                    [count] if count.bytes().all(|byte| byte.is_ascii_digit()) => {
+                        count.parse().ok()
+                    }
+                    _ => None,
+                };
+                let Some(rest) = count.and_then(|count| self.args.get(count..)) else {
+                    return Ok(Some(1));
+                };
+                self.args = rest;
+                0
+            }
+            "unset" => {
+                for key in args {
+                    validate_key(key)?;
+                }
+                for key in args {
+                    self.set_env(key.clone(), None)?;
+                }
+                0
+            }
+            "dotenv" => self.dotenv(args, routes)?,
+            "pwd" | "cwd" if args.is_empty() => {
+                routes
+                    .out
+                    .write(format!("{}\n", self.cwd.display()).as_bytes())?;
+                0
+            }
+            "pwd" | "cwd" => return Err(builtin_error(name, "expected no operands")),
+            "cd" | "pushd" | "popd" => {
+                self.change_directory(name, args, routes)?;
+                0
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(code))
+    }
 
-        for redirect in redirects {
-            match redirect {
-                Redirect::StdoutCreate(word) => {
-                    let file = self.open_write_file(word, false)?;
-                    cmd = cmd.stdout(Stdio::from(file));
-                    has_stdout_redirect = true;
+    fn change_directory(
+        &mut self,
+        name: &str,
+        args: &[String],
+        routes: &Routes,
+    ) -> Result<(), Error> {
+        let use_previous = name == "cd" && matches!(args, [dir] if dir == "-");
+        let requested = match (name, args) {
+            ("cd", []) => {
+                let env = self.env.borrow();
+                let home = env_get(&env, "HOME").or_else(|| {
+                    if cfg!(windows) {
+                        env_get(&env, "USERPROFILE")
+                    } else {
+                        None
+                    }
+                });
+                self.path(
+                    home.filter(|dir| !dir.is_empty())
+                        .ok_or_else(|| builtin_error(name, "home directory not set"))?,
+                )
+            }
+            ("cd", [_]) if use_previous => self
+                .old_cwd
+                .clone()
+                .or_else(|| {
+                    env_get(&self.env.borrow(), "OLDPWD")
+                        .filter(|dir| !dir.is_empty())
+                        .map(|dir| self.path(dir))
+                })
+                .ok_or_else(|| builtin_error(name, "previous directory not set"))?,
+            ("cd" | "pushd", [dir]) => self.path(dir),
+            ("pushd" | "popd", []) => self
+                .dir_stack
+                .last()
+                .cloned()
+                .ok_or_else(|| builtin_error(name, "directory stack is empty"))?,
+            _ => return Err(builtin_error(name, "unexpected directory operands")),
+        };
+        let next = requested.canonicalize().map_err(io_error)?;
+        if !next.is_dir() {
+            return Err(builtin_error(name, "not a directory"));
+        }
+        if matches!(name, "pushd" | "popd") && args.is_empty() {
+            self.dir_stack.pop();
+        }
+        if name == "pushd" {
+            self.dir_stack.push(self.cwd.clone());
+        }
+        let previous = std::mem::replace(&mut self.cwd, next);
+        let env = Arc::make_mut(self.env.get_mut());
+        env_insert(
+            env,
+            "OLDPWD".into(),
+            previous.to_string_lossy().into_owned(),
+        );
+        env_insert(env, "PWD".into(), self.cwd.to_string_lossy().into_owned());
+        self.old_cwd = Some(previous);
+        if name != "cd" || use_previous {
+            let mut text = self.cwd.to_string_lossy().into_owned();
+            if name != "cd" {
+                for dir in self.dir_stack.iter().rev() {
+                    text.push(' ');
+                    text.push_str(&dir.to_string_lossy());
                 }
-                Redirect::StdoutAppend(word) => {
-                    let file = self.open_write_file(word, true)?;
-                    cmd = cmd.stdout(Stdio::from(file));
-                    has_stdout_redirect = true;
+            }
+            text.push('\n');
+            routes.out.write(text.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn export(&self, words: &[Word], routes: &Routes) -> Result<i32, Error> {
+        for word in words {
+            if matches!(word.parts.as_slice(), [WordPart::AllArgs]) {
+                for arg in self.args {
+                    if let Some((key, val)) = arg.split_once('=') {
+                        self.set_env(key.to_owned(), Some(val.to_owned()))?;
+                    } else {
+                        validate_key(arg)?;
+                    }
                 }
-                Redirect::StderrCreate(word) => {
-                    let file = self.open_write_file(word, false)?;
-                    cmd = cmd.stderr(Stdio::from(file));
-                    has_stderr_redirect = true;
+                continue;
+            }
+            let (key, val) = self.assignment(word, routes)?;
+            if val.is_some() {
+                self.set_env(key, val)?;
+            }
+        }
+        Ok(self.last_subst.take().unwrap_or(0))
+    }
+
+    fn dotenv(&self, args: &[String], routes: &Routes) -> Result<i32, Error> {
+        if args.is_empty() {
+            return Err(builtin_error("dotenv", "expected at least one file"));
+        }
+        for arg in args {
+            let contents = read_text(&self.path(arg), INTERMEDIATE_LIMIT, &self.limits)?;
+            let document = neotales_dotenv::parse(&contents);
+            if document.first_invalid().is_some() {
+                return Err(builtin_error("dotenv", "invalid dotenv document"));
+            }
+            for entry in document.assignments() {
+                self.limits.check()?;
+                validate_key(entry.key())?;
+                let value = match entry.quote() {
+                    QuoteStyle::Single | QuoteStyle::Raw => entry.value().to_owned(),
+                    QuoteStyle::Unquoted | QuoteStyle::Double => {
+                        self.expand_text(entry.value(), routes)?.into_owned()
+                    }
+                    _ => return Err(builtin_error("dotenv", "unsupported quote style")),
+                };
+                self.set_env(entry.key().to_owned(), Some(value))?;
+            }
+        }
+        Ok(0)
+    }
+
+    fn assignment(&self, word: &Word, routes: &Routes) -> Result<(String, Option<String>), Error> {
+        for (index, part) in word.parts.iter().enumerate() {
+            let (WordPart::Literal(raw) | WordPart::Expandable(raw)) = part else {
+                continue;
+            };
+            if let Some((key, value)) = raw.split_once('=') {
+                let mut name = self.expand_parts(&word.parts[..index], routes)?;
+                let mut value_text = String::new();
+                if matches!(part, WordPart::Expandable(_)) {
+                    name.push_str(&self.expand_text(key, routes)?);
+                    validate_key(&name)?;
+                    value_text.push_str(&self.expand_text(value, routes)?);
+                } else {
+                    name.push_str(key);
+                    validate_key(&name)?;
+                    value_text.push_str(value);
                 }
-                Redirect::StderrAppend(word) => {
-                    let file = self.open_write_file(word, true)?;
-                    cmd = cmd.stderr(Stdio::from(file));
-                    has_stderr_redirect = true;
+                append_text(
+                    &mut value_text,
+                    &self.expand_parts(&word.parts[index + 1..], routes)?,
+                )?;
+                return Ok((name, Some(value_text)));
+            }
+        }
+        let name = self.expand_word(word, routes)?;
+        validate_key(&name)?;
+        Ok((name, None))
+    }
+
+    fn expand_words(&self, words: &[Word], routes: &Routes) -> Result<Vec<String>, Error> {
+        let mut bytes = 0usize;
+        let mut expanded = Vec::with_capacity(words.len());
+        for word in words {
+            self.limits.check()?;
+            if matches!(word.parts.as_slice(), [WordPart::AllArgs]) {
+                for arg in self.args {
+                    bytes = charge_word(bytes, arg)?;
+                    expanded.push(arg.clone());
                 }
-                Redirect::StdinFile(word) => {
-                    let path = self.resolve_redirect_path(word)?;
-                    let file = File::open(&path).map_err(|source| Error::Io {
-                        path: Some(path),
-                        source,
+            } else {
+                let value = self.expand_word(word, routes)?;
+                bytes = charge_word(bytes, &value)?;
+                expanded.push(value);
+            }
+        }
+        Ok(expanded)
+    }
+
+    fn expand_word(&self, word: &Word, routes: &Routes) -> Result<String, Error> {
+        self.expand_parts(&word.parts, routes)
+    }
+
+    fn expand_parts(&self, parts: &[WordPart], routes: &Routes) -> Result<String, Error> {
+        let mut result = String::new();
+        for part in parts {
+            self.limits.check()?;
+            match part {
+                WordPart::Literal(raw) => append_text(&mut result, raw)?,
+                WordPart::Expandable(raw) => {
+                    append_text(&mut result, &self.expand_text(raw, routes)?)?;
+                }
+                WordPart::CommandSubst(script) => {
+                    let (code, bytes) = self.substitute(script, routes)?;
+                    self.last_subst.set(Some(code));
+                    let text = String::from_utf8_lossy(&bytes);
+                    let mut stripped = text.as_ref();
+                    while let Some(line) = stripped.strip_suffix('\n') {
+                        stripped = line.strip_suffix('\r').unwrap_or(line);
+                    }
+                    append_text(&mut result, stripped)?;
+                }
+                WordPart::Arithmetic(expr) => {
+                    let count = self.args.len().to_string();
+                    let env = self.env.borrow();
+                    let value = expr.evaluate(|name| {
+                        if name == "#" {
+                            Some(&count)
+                        } else if let Ok(index) = name.parse::<usize>() {
+                            if index == 0 {
+                                Some(KEY_NAME)
+                            } else {
+                                self.args.get(index - 1).map(String::as_str)
+                            }
+                        } else {
+                            runtime_variable(name)
+                                .or_else(|| env_get(&env, name).map(String::as_str))
+                        }
                     })?;
-                    cmd = cmd.stdin(Stdio::from(file));
-                    has_stdin_redirect = true;
+                    append_text(&mut result, &value.to_string())?;
                 }
-                Redirect::StdinCommand(inner) => {
-                    self.check_depth()?;
-                    let mut sub =
-                        self.fork_subshell(true, self.capture_stderr, None, self.depth + 1);
-                    let _ = sub.run_script(inner)?;
-                    append_output(&mut self.stderr, sub.stderr, self.max_output_bytes);
-                    let (stdio, handle) = pipe_bytes_to_stdio(sub.stdout)?;
-                    cmd = cmd.stdin(stdio);
-                    writers.push(handle);
-                    has_stdin_redirect = true;
-                }
+                WordPart::AllArgs => return Err(Error::Env("\"$@\" requires a word list".into())),
             }
         }
+        Ok(result)
+    }
 
-        if !has_stdin_redirect {
-            if let Some(bytes) = piped_stdin {
-                let (stdio, handle) = pipe_bytes_to_stdio(bytes)?;
-                cmd = cmd.stdin(stdio);
-                writers.push(handle);
-            } else if is_first_in_pipeline && self.capture_stdout && self.capture_stderr {
-                cmd = cmd.stdin(Stdio::null());
-            }
+    fn expand_text<'text>(
+        &self,
+        text: &'text str,
+        _routes: &Routes,
+    ) -> Result<Cow<'text, str>, Error> {
+        if !text.contains('$') {
+            return Ok(Cow::Borrowed(text));
         }
-
-        if !has_stdout_redirect && self.capture_stdout && capture_stdout_if_unredirected {
-            cmd = cmd.stdout(Stdio::piped());
+        let variables = inspect_references(text, self.args.len())?;
+        let set_error = RefCell::new(None);
+        let mut options = ExpandOptions::new()
+            .with_max_depth(64)
+            .with_max_input_bytes(INTERMEDIATE_LIMIT)
+            .with_max_output_bytes(INTERMEDIATE_LIMIT)
+            .with_get(|key| {
+                runtime_variable(key)
+                    .map(str::to_owned)
+                    .or_else(|| env_get(&self.env.borrow(), key).cloned())
+            })
+            .with_set(|key, value| {
+                self.set_env(key.to_owned(), Some(value.to_owned()))
+                    .map_err(|err| {
+                        set_error.replace(Some(err));
+                        "environment write rejected".into()
+                    })
+            });
+        let positional = if variables.positional { self.args } else { &[] };
+        options = options
+            .with_unix_args(std::iter::once(KEY_NAME).chain(positional.iter().map(String::as_str)));
+        let result = options.expand(&variables.text);
+        drop(options);
+        if let Some(err) = set_error.into_inner() {
+            return Err(err);
         }
-        if !has_stderr_redirect && self.capture_stderr {
-            cmd = cmd.stderr(Stdio::piped());
-        }
-
-        Ok(BuiltCommand {
-            command: cmd,
-            has_stdout_redirect,
-            has_stderr_redirect,
+        result.map(Cow::Owned).map_err(|err| match err {
+            EnvError::LimitExceeded {
+                kind: LimitKind::InputBytes | LimitKind::OutputBytes,
+                ..
+            } => Error::IntermediateLimit,
+            _ => Error::Env(err.to_string()),
         })
     }
 
-    fn collect_redirect_targets(&self, redirects: &[Redirect]) -> Result<RedirectTargets, Error> {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        for redirect in redirects {
-            match redirect {
-                Redirect::StdoutCreate(word) => {
-                    stdout.push((self.resolve_redirect_path(word)?, false));
-                }
-                Redirect::StdoutAppend(word) => {
-                    stdout.push((self.resolve_redirect_path(word)?, true));
-                }
-                Redirect::StderrCreate(word) => {
-                    stderr.push((self.resolve_redirect_path(word)?, false));
-                }
-                Redirect::StderrAppend(word) => {
-                    stderr.push((self.resolve_redirect_path(word)?, true));
-                }
-                Redirect::StdinFile(_) | Redirect::StdinCommand(_) => {}
-            }
-        }
-        Ok(RedirectTargets { stdout, stderr })
-    }
-
-    fn create_empty_redirect_targets(&self, redirects: &[Redirect]) -> Result<(), Error> {
-        let targets = self.collect_redirect_targets(redirects)?;
-        if !targets.stdout.is_empty() {
-            write_redirect_targets(&targets.stdout, &[])?;
-        }
-        if !targets.stderr.is_empty() {
-            write_redirect_targets(&targets.stderr, &[])?;
-        }
-        Ok(())
-    }
-
-    fn emit_builtin_output(
-        &mut self,
-        targets: &RedirectTargets,
-        stdout_bytes: Vec<u8>,
-    ) -> Result<(), Error> {
-        if targets.stdout.is_empty() {
-            if !stdout_bytes.is_empty() {
-                if self.capture_stdout {
-                    append_output(&mut self.stdout, stdout_bytes, self.max_output_bytes);
-                } else {
-                    let _ = std::io::stdout().write_all(&stdout_bytes);
-                }
-            }
-        } else {
-            write_redirect_targets(&targets.stdout, &stdout_bytes)?;
-        }
-        if !targets.stderr.is_empty() {
-            write_redirect_targets(&targets.stderr, &[])?;
-        }
-        Ok(())
-    }
-
-    fn run_builtin(&mut self, name: &str, expr: &CommandExpr) -> Result<i32, Error> {
-        let targets = self.collect_redirect_targets(&expr.redirects)?;
-
-        let (code, stdout_bytes) = match name {
-            "export" => (self.builtin_export(&expr.words[1..])?, Vec::new()),
-            "dotenv" => (self.builtin_dotenv(&expr.words[1..])?, Vec::new()),
-            "unset" => (self.builtin_unset(&expr.words[1..])?, Vec::new()),
-            "cd" => self.builtin_cd(&expr.words[1..])?,
-            "pwd" | "cwd" => self.builtin_pwd(name, &expr.words[1..])?,
-            "pushd" => self.builtin_pushd(&expr.words[1..])?,
-            "popd" => self.builtin_popd(&expr.words[1..])?,
-            "exit" => (self.builtin_exit(&expr.words[1..])?, Vec::new()),
-            "return" => (self.builtin_return(&expr.words[1..])?, Vec::new()),
-            "true" => (0, Vec::new()),
-            "false" => (1, Vec::new()),
-            _ => unreachable!("is_builtin checked"),
-        };
-
-        self.emit_builtin_output(&targets, stdout_bytes)?;
-        Ok(code)
-    }
-
-    fn run_fallback_builtin(&mut self, name: &str, expr: &CommandExpr) -> Result<i32, Error> {
-        let mut args = Vec::with_capacity(expr.words.len().saturating_sub(1));
-        for word in &expr.words[1..] {
-            args.push(self.expand_word(word)?);
-        }
-
-        let io = self.collect_block_redirects(&expr.redirects)?;
-        let interactive_stdin = !self.capture_stdout && !self.capture_stderr;
-        let out = run_fallback(
-            name,
-            &args,
-            io.stdin_data.as_deref(),
-            &self.cwd,
-            &self.env.borrow(),
-            interactive_stdin,
-        );
-        self.flush_block_outputs(
-            &io.stdout_targets,
-            &io.stderr_targets,
-            out.stdout,
-            out.stderr,
-        )?;
-        Ok(out.code)
-    }
-
-    fn builtin_exit(&mut self, args: &[Word]) -> Result<i32, Error> {
-        let code = match args {
-            [] => env_get(&self.env.borrow(), "EXIT_CODE")
-                .and_then(|value| value.trim().parse::<i32>().ok())
-                .unwrap_or(0),
-            [word] => {
-                let raw = self.expand_word(word)?;
-                raw.trim().parse::<i32>().map_err(|_| Error::Builtin {
-                    name: "exit".to_owned(),
-                    message: format!("invalid exit code '{raw}'"),
-                })?
-            }
-            _ => {
-                return Err(Error::Builtin {
-                    name: "exit".to_owned(),
-                    message: format!("expected at most 1 argument, got {}", args.len()),
-                });
-            }
-        };
-        self.set_exit_code(code);
-        self.exited = Some(code);
-        Ok(code)
-    }
-
-    fn builtin_return(&mut self, args: &[Word]) -> Result<i32, Error> {
-        let code = match args {
-            [] => 0,
-            [word] => {
-                let raw = self.expand_word(word)?;
-                raw.trim().parse::<i32>().map_err(|_| Error::Builtin {
-                    name: "return".to_owned(),
-                    message: format!("invalid return code '{raw}'"),
-                })?
-            }
-            _ => {
-                return Err(Error::Builtin {
-                    name: "return".to_owned(),
-                    message: format!("expected at most 1 argument, got {}", args.len()),
-                });
-            }
-        };
-        self.set_exit_code(code);
-        self.exited = Some(code);
-        Ok(code)
-    }
-
-    fn builtin_export(&mut self, args: &[Word]) -> Result<i32, Error> {
-        self.last_subst_code.set(None);
-        for word in args {
-            let (key, maybe_value) = self.split_and_expand_assignment(word)?;
-            if key.is_empty() || key.contains('=') {
-                return Err(Error::Builtin {
-                    name: "export".to_owned(),
-                    message: format!("invalid variable name '{key}'"),
-                });
-            }
-            if let Some(value) = maybe_value {
-                env_insert(&mut self.env.borrow_mut(), key, value);
-            }
-        }
-        Ok(self.last_subst_code.take().unwrap_or(0))
-    }
-
-    fn builtin_dotenv(&mut self, args: &[Word]) -> Result<i32, Error> {
-        if args.is_empty() {
-            return Err(Error::Builtin {
-                name: "dotenv".to_owned(),
-                message: "expected at least one dotenv file path".to_owned(),
-            });
-        }
-
-        for word in args {
-            let raw_path = self.expand_word(word)?;
-            let path = self.resolve_path(&raw_path);
-            let contents = std::fs::read_to_string(&path).map_err(|source| Error::Io {
-                path: Some(path.clone()),
-                source,
-            })?;
-            let document = neotales_dotenv::parse(&contents);
-            if let Some((message, span)) = document.first_invalid() {
-                return Err(Error::Builtin {
-                    name: "dotenv".to_owned(),
-                    message: format!("{}:{}: {message}", path.display(), span.line),
-                });
-            }
-            for assignment in document.assignments() {
-                let value = match assignment.quote {
-                    QuoteStyle::Single | QuoteStyle::Raw => assignment.value.clone(),
-                    QuoteStyle::Unquoted | QuoteStyle::Double => {
-                        self.expand_text(&assignment.value)?
-                    }
-                };
-                env_insert(&mut self.env.borrow_mut(), assignment.key.clone(), value);
-            }
-        }
-        Ok(0)
-    }
-
-    fn builtin_unset(&mut self, args: &[Word]) -> Result<i32, Error> {
-        for word in args {
-            let key = self.expand_word(word)?;
-            env_remove(&mut self.env.borrow_mut(), &key);
-        }
-        Ok(0)
-    }
-
-    fn builtin_cd(&mut self, args: &[Word]) -> Result<(i32, Vec<u8>), Error> {
-        let mut print_dir = false;
-        let canonical = match args {
-            [] => {
-                let env_ref = self.env.borrow();
-                #[cfg(windows)]
-                let home = env_get(&env_ref, "HOME").or_else(|| env_get(&env_ref, "USERPROFILE"));
-                #[cfg(not(windows))]
-                let home = env_get(&env_ref, "HOME");
-                let home = home
-                    .filter(|value| !value.is_empty())
-                    .cloned()
-                    .ok_or_else(|| Error::Builtin {
-                        name: "cd".to_owned(),
-                        message: "HOME not set".to_owned(),
-                    })?;
-                drop(env_ref);
-                self.resolve_directory("cd", &home)?
-            }
-            [word] => {
-                let target = self.expand_word(word)?;
-                if target == "-" {
-                    print_dir = true;
-                    let previous = self
-                        .old_cwd
-                        .clone()
-                        .or_else(|| {
-                            env_get(&self.env.borrow(), "OLDPWD")
-                                .filter(|value| !value.is_empty())
-                                .map(PathBuf::from)
-                        })
-                        .ok_or_else(|| Error::Builtin {
-                            name: "cd".to_owned(),
-                            message: "OLDPWD not set".to_owned(),
-                        })?;
-                    verify_directory("cd", &previous)?
-                } else {
-                    self.resolve_directory("cd", &target)?
-                }
-            }
-            _ => {
-                return Err(Error::Builtin {
-                    name: "cd".to_owned(),
-                    message: format!("expected at most 1 directory argument, got {}", args.len()),
-                });
-            }
-        };
-        self.apply_cwd(canonical);
-        let out = if print_dir {
-            format!("{}\n", self.cwd.display()).into_bytes()
-        } else {
-            Vec::new()
-        };
-        Ok((0, out))
-    }
-
-    fn builtin_pwd(&self, name: &str, args: &[Word]) -> Result<(i32, Vec<u8>), Error> {
-        if !args.is_empty() {
-            return Err(Error::Builtin {
-                name: name.to_owned(),
-                message: format!("expected 0 arguments, got {}", args.len()),
-            });
-        }
-        Ok((0, format!("{}\n", self.cwd.display()).into_bytes()))
-    }
-
-    fn builtin_pushd(&mut self, args: &[Word]) -> Result<(i32, Vec<u8>), Error> {
-        match args {
-            [] => {
-                let Some(top) = self.dir_stack.pop() else {
-                    return Err(Error::Builtin {
-                        name: "pushd".to_owned(),
-                        message: "directory stack empty".to_owned(),
-                    });
-                };
-                match verify_directory("pushd", &top) {
-                    Ok(canonical) => {
-                        self.dir_stack.push(self.cwd.clone());
-                        self.apply_cwd(canonical);
-                    }
-                    Err(err) => {
-                        self.dir_stack.push(top);
-                        return Err(err);
-                    }
-                }
-            }
-            [word] => {
-                let target = self.expand_word(word)?;
-                let canonical = self.resolve_directory("pushd", &target)?;
-                self.dir_stack.push(self.cwd.clone());
-                self.apply_cwd(canonical);
-            }
-            _ => {
-                return Err(Error::Builtin {
-                    name: "pushd".to_owned(),
-                    message: format!("expected at most 1 directory argument, got {}", args.len()),
-                });
-            }
-        }
-        Ok((0, self.format_dir_stack().into_bytes()))
-    }
-
-    fn builtin_popd(&mut self, args: &[Word]) -> Result<(i32, Vec<u8>), Error> {
-        if !args.is_empty() {
-            return Err(Error::Builtin {
-                name: "popd".to_owned(),
-                message: format!("expected 0 arguments, got {}", args.len()),
-            });
-        }
-        let Some(top) = self.dir_stack.pop() else {
-            return Err(Error::Builtin {
-                name: "popd".to_owned(),
-                message: "directory stack empty".to_owned(),
-            });
-        };
-        let canonical = match verify_directory("popd", &top) {
-            Ok(dir) => dir,
-            Err(err) => {
-                self.dir_stack.push(top);
-                return Err(err);
-            }
-        };
-        self.apply_cwd(canonical);
-        Ok((0, self.format_dir_stack().into_bytes()))
-    }
-
-    fn resolve_directory(&self, builtin: &str, raw_target: &str) -> Result<PathBuf, Error> {
-        let resolved = self.resolve_path(raw_target);
-        verify_directory(builtin, &resolved)
-    }
-
-    fn apply_cwd(&mut self, next: PathBuf) {
-        let previous = std::mem::replace(&mut self.cwd, next);
-        let mut env = self.env.borrow_mut();
-        env_insert(
-            &mut env,
-            "OLDPWD".to_owned(),
-            previous.to_string_lossy().into_owned(),
-        );
-        env_insert(
-            &mut env,
-            "PWD".to_owned(),
-            self.cwd.to_string_lossy().into_owned(),
-        );
-        drop(env);
-        self.old_cwd = Some(previous);
-    }
-
-    fn format_dir_stack(&self) -> String {
-        let mut line = self.cwd.to_string_lossy().into_owned();
-        for dir in self.dir_stack.iter().rev() {
-            line.push(' ');
-            line.push_str(&dir.to_string_lossy());
-        }
-        line.push('\n');
-        line
-    }
-
-    fn split_and_expand_assignment(&self, word: &Word) -> Result<(String, Option<String>), Error> {
-        for (part_index, part) in word.parts.iter().enumerate() {
-            let raw = match part {
-                WordPart::Literal(text) | WordPart::Expandable(text) => text,
-                WordPart::CommandSubst(_) => continue,
-            };
-            if let Some(eq_pos) = raw.find('=') {
-                let mut key_parts = word.parts[..part_index].to_vec();
-                let before_eq = &raw[..eq_pos];
-                if !before_eq.is_empty() {
-                    key_parts.push(match part {
-                        WordPart::Literal(_) => WordPart::Literal(before_eq.to_owned()),
-                        WordPart::Expandable(_) => WordPart::Expandable(before_eq.to_owned()),
-                        WordPart::CommandSubst(_) => unreachable!(),
-                    });
-                }
-
-                let mut val_parts = Vec::new();
-                let after_eq = &raw[eq_pos + 1..];
-                if !after_eq.is_empty() {
-                    val_parts.push(match part {
-                        WordPart::Literal(_) => WordPart::Literal(after_eq.to_owned()),
-                        WordPart::Expandable(_) => WordPart::Expandable(after_eq.to_owned()),
-                        WordPart::CommandSubst(_) => unreachable!(),
-                    });
-                }
-                val_parts.extend_from_slice(&word.parts[part_index + 1..]);
-
-                let key = self.expand_word(&Word { parts: key_parts })?;
-                let val = self.expand_word(&Word { parts: val_parts })?;
-                return Ok((key, Some(val)));
-            }
-        }
-
-        let key = self.expand_word(word)?;
-        Ok((key, None))
-    }
-
-    fn expand_word(&self, word: &Word) -> Result<String, Error> {
-        let mut out = String::new();
-        for part in &word.parts {
-            match part {
-                WordPart::Literal(text) => out.push_str(text),
-                WordPart::Expandable(text) => out.push_str(&self.expand_text(text)?),
-                WordPart::CommandSubst(script) => {
-                    self.check_depth()?;
-                    let mut sub = self.fork_subshell(true, false, None, self.depth + 1);
-                    let code = sub.run_script(script)?;
-                    self.last_subst_code.set(Some(code));
-                    let mut text = String::from_utf8_lossy(&sub.stdout).into_owned();
-                    while text.ends_with('\n') {
-                        text.pop();
-                        if text.ends_with('\r') {
-                            text.pop();
-                        }
-                    }
-                    out.push_str(&text);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn expand_text(&self, text: &str) -> Result<String, Error> {
-        if !text.contains('$') {
-            return Ok(text.to_owned());
-        }
-        let reader_env = Rc::clone(&self.env);
-        let writer_env = Rc::clone(&self.env);
-        let mut options = ExpandOptions::new()
-            .with_get(move |name| env_get(&reader_env.borrow(), name).cloned())
-            .with_set(move |name, value| {
-                env_insert(
-                    &mut writer_env.borrow_mut(),
-                    name.to_owned(),
-                    value.to_owned(),
-                );
-                Ok(())
-            });
-        if !self.args.is_empty() {
-            options = options.with_unix_args(
-                std::iter::once("vrun".to_owned()).chain(self.args.iter().cloned()),
-            );
-        }
-        options
-            .expand(text)
-            .map_err(|error| Error::Env(error.to_string()))
-    }
-
-    fn resolve_path(&self, raw: &str) -> PathBuf {
-        let path = Path::new(raw);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.cwd.join(path)
-        }
-    }
-
-    fn resolve_redirect_path(&self, word: &Word) -> Result<PathBuf, Error> {
-        let raw = self.expand_word(word)?;
-        Ok(self.resolve_path(&raw))
-    }
-
-    fn open_write_file(&self, word: &Word, append: bool) -> Result<File, Error> {
-        let path = self.resolve_redirect_path(word)?;
-        open_write_target(&path, append)
-    }
-}
-
-struct BuiltCommand {
-    command: Command,
-    has_stdout_redirect: bool,
-    has_stderr_redirect: bool,
-}
-
-#[derive(Default)]
-struct WriterGuard(Vec<JoinHandle<()>>);
-
-impl WriterGuard {
-    fn push(&mut self, handle: JoinHandle<()>) {
-        self.0.push(handle);
-    }
-
-    fn join_all(&mut self) {
-        for handle in self.0.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for WriterGuard {
-    fn drop(&mut self) {
-        self.join_all();
-    }
-}
-
-struct RedirectTargets {
-    stdout: Vec<(PathBuf, bool)>,
-    stderr: Vec<(PathBuf, bool)>,
-}
-
-struct BlockRedirects {
-    stdin_data: Option<Vec<u8>>,
-    stdout_targets: Vec<(PathBuf, bool)>,
-    stderr_targets: Vec<(PathBuf, bool)>,
-}
-
-fn verify_directory(builtin: &str, path: &Path) -> Result<PathBuf, Error> {
-    let canonical = path.canonicalize().map_err(|source| Error::Io {
-        path: Some(path.to_path_buf()),
-        source,
-    })?;
-    if !canonical.is_dir() {
-        return Err(Error::Builtin {
-            name: builtin.to_owned(),
-            message: format!("not a directory: {}", canonical.display()),
+    fn substitute(&self, script: &Script, routes: &Routes) -> Result<(i32, Vec<u8>), Error> {
+        let mut sub = self.fork(Routes {
+            input: routes.input.clone(),
+            out: Sink::capture(Some(INTERMEDIATE_LIMIT), true),
+            err: routes.err.clone(),
         });
-    }
-    Ok(canonical)
-}
-
-fn env_insert(map: &mut BTreeMap<String, String>, key: String, value: String) {
-    #[cfg(windows)]
-    env_remove(map, &key);
-    map.insert(key, value);
-}
-
-fn env_remove(map: &mut BTreeMap<String, String>, key: &str) {
-    #[cfg(windows)]
-    {
-        let existing: Vec<String> = map
-            .keys()
-            .filter(|candidate| candidate.eq_ignore_ascii_case(key))
-            .cloned()
-            .collect();
-        for k in existing {
-            map.remove(&k);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        map.remove(key);
+        let code = sub.run_script(script)?;
+        Ok((code, sub.routes.out.take()?))
     }
 }
 
-pub(crate) fn env_get<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Option<&'a String> {
-    #[cfg(windows)]
-    {
-        if let Some(exact) = map.get(key) {
-            return Some(exact);
-        }
-        map.iter()
-            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
-            .map(|(_, value)| value)
-    }
-    #[cfg(not(windows))]
-    {
-        map.get(key)
+fn builtin_error(name: &str, message: &str) -> Error {
+    Error::Builtin {
+        name: name.into(),
+        message: message.into(),
     }
 }
 
-fn append_output(dst: &mut Vec<u8>, mut src: Vec<u8>, limit: Option<usize>) {
-    let Some(max) = limit else {
-        if dst.is_empty() {
-            *dst = src;
-        } else {
-            dst.extend_from_slice(&src);
-        }
-        return;
-    };
-    if dst.len() >= max {
-        return;
-    }
-    let remaining = max - dst.len();
-    if dst.is_empty() {
-        if src.len() > max {
-            src.truncate(max);
-        }
-        *dst = src;
+fn pipe_closed(err: &Error) -> bool {
+    matches!(err, Error::Io { source, .. } if source.kind() == io::ErrorKind::BrokenPipe)
+}
+
+fn stdout_stdio(sink: &Sink) -> Result<Stdio, Error> {
+    if matches!(sink, Sink::Stdout) {
+        Ok(Stdio::inherit())
     } else {
-        let take = src.len().min(remaining);
-        dst.extend_from_slice(&src[..take]);
+        sink.stdio()
     }
 }
 
-fn try_as_external_commands<'a>(
-    stages: &'a [Node],
-    env: &BTreeMap<String, String>,
-    cwd: &Path,
-) -> Option<Vec<&'a CommandExpr>> {
-    let mut exprs = Vec::with_capacity(stages.len());
-    for stage in stages {
-        let Node::Command(cmd) = stage else {
-            return None;
-        };
-        if leading_assignment_count(&cmd.words) > 0 {
-            return None;
-        }
-        let program = static_word(&cmd.words[0])?;
-        if is_builtin(&program) {
-            return None;
-        }
-        if is_fallback_builtin(&program) && resolve_in_env_path(&program, env, cwd).is_none() {
-            return None;
-        }
-        exprs.push(cmd);
-    }
-    Some(exprs)
+fn capture_pipe(
+    sink: Sink,
+    limits: &Arc<Limits>,
+) -> Result<(io::PipeWriter, mpsc::Receiver<Result<(), Error>>), Error> {
+    let (mut reader, writer) = io::pipe().map_err(io_error)?;
+    let (sender, receiver) = mpsc::channel();
+    let limits = Arc::clone(limits);
+    thread::Builder::new()
+        .spawn(move || {
+            let result = (|| {
+                let mut buf = [0; 8192];
+                loop {
+                    match crate::transport::read_pipe(&mut reader, &mut buf, &limits) {
+                        Ok(0) => return Ok(()),
+                        Ok(n) => sink.write(&buf[..n])?,
+                        Err(err) => return Err(err),
+                    }
+                }
+            })();
+            let _ = sender.send(result);
+        })
+        .map_err(io_error)?;
+    Ok((writer, receiver))
 }
 
-fn static_word(word: &Word) -> Option<String> {
-    let mut out = String::new();
-    for part in &word.parts {
-        match part {
-            WordPart::Literal(text) => out.push_str(text),
-            WordPart::Expandable(text) if !text.contains('$') => out.push_str(text),
-            WordPart::Expandable(_) | WordPart::CommandSubst(_) => return None,
-        }
+fn wait_drain(drain: &mpsc::Receiver<Result<(), Error>>, limits: &Limits) -> Result<(), Error> {
+    match limits.remaining()? {
+        Some(remaining) => drain.recv_timeout(remaining).map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+            mpsc::RecvTimeoutError::Disconnected => {
+                io_error(io::Error::other("capture worker stopped"))
+            }
+        })?,
+        None => drain
+            .recv()
+            .map_err(|_| io_error(io::Error::other("capture worker stopped")))?,
     }
-    Some(out)
+}
+
+fn start_failure(code: i32, routes: &Routes) -> Result<i32, Error> {
+    let message = if code == 127 {
+        b"command not found\n".as_slice()
+    } else {
+        b"command could not be executed\n"
+    };
+    routes.err.write(message)?;
+    Ok(code)
+}
+
+fn could_not_start(err: &io::Error) -> Option<i32> {
+    match err.kind() {
+        io::ErrorKind::NotFound => Some(127),
+        io::ErrorKind::PermissionDenied => Some(126),
+        #[cfg(unix)]
+        _ if err.raw_os_error() == Some(nix::errno::Errno::ENOEXEC as i32) => Some(126),
+        // ERROR_BAD_EXE_FORMAT.
+        #[cfg(windows)]
+        _ if err.raw_os_error() == Some(193) => Some(126),
+        _ => None,
+    }
+}
+
+fn validate_key(key: &str) -> Result<(), Error> {
+    if runtime_variable(key).is_some() {
+        return Err(Error::ReadOnlyVariable);
+    }
+    if key.is_empty() || key.contains(['=', '\0']) {
+        return Err(Error::Env("invalid environment key".into()));
+    }
+    Ok(())
+}
+
+fn write_env(env: &mut Env, key: String, value: Option<String>) -> Result<(), Error> {
+    validate_key(&key)?;
+    if let Some(value) = value {
+        if value.contains('\0') {
+            return Err(Error::Env("invalid environment value".into()));
+        }
+        env_insert(env, key, value);
+    } else {
+        env_remove(env, &key);
+    }
+    Ok(())
+}
+
+fn names_equal(left: &str, right: &str) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+fn runtime_variable(key: &str) -> Option<&'static str> {
+    [
+        ("VAEL_OS", std::env::consts::OS),
+        ("VAEL_ARCH", std::env::consts::ARCH),
+        ("VAEL_OS_FAMILY", std::env::consts::FAMILY),
+        ("VAEL_EXE_SUFFIX", std::env::consts::EXE_SUFFIX),
+        ("VAEL_PATH_SEP", std::path::MAIN_SEPARATOR_STR),
+    ]
+    .into_iter()
+    .find_map(|(name, value)| names_equal(name, key).then_some(value))
+}
+
+fn env_insert(env: &mut Env, key: String, value: String) {
+    #[cfg(windows)]
+    env_remove(env, &key);
+    env.insert(key, value);
+}
+
+fn env_remove(env: &mut Env, key: &str) {
+    #[cfg(windows)]
+    env.retain(|candidate, _| !names_equal(candidate, key));
+    #[cfg(not(windows))]
+    env.remove(key);
+}
+
+pub(crate) fn env_get<'a>(env: &'a Env, key: &str) -> Option<&'a String> {
+    env.get(key).or_else(|| {
+        if cfg!(windows) {
+            env.iter()
+                .find_map(|(candidate, value)| names_equal(candidate, key).then_some(value))
+        } else {
+            None
+        }
+    })
+}
+
+struct References<'a> {
+    text: Cow<'a, str>,
+    positional: bool,
+}
+
+fn inspect_references(text: &str, count: usize) -> Result<References<'_>, Error> {
+    let mut positional = false;
+    let mut rewritten = String::new();
+    let mut start = 0;
+    let mut i = 0;
+    let bytes = text.as_bytes();
+    while let Some(&ch) = bytes.get(i) {
+        if ch == b'\\' {
+            i += 2;
+            continue;
+        }
+        if ch != b'$' {
+            i += 1;
+            continue;
+        }
+        let tail = &text[i + 1..];
+        match tail.as_bytes().first() {
+            Some(b'$') => i += 1,
+            Some(b'#') => {
+                rewritten.push_str(&text[start..i]);
+                rewritten.push_str(&count.to_string());
+                start = i + 2;
+                i += 1;
+            }
+            Some(b'0'..=b'9') => positional = true,
+            Some(b'{') => {
+                let name = &tail[1..];
+                positional |= name.starts_with(|c: char| c.is_ascii_digit());
+                let end = name
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                    .count();
+                if name[end..].starts_with(":=") && runtime_variable(&name[..end]).is_some() {
+                    return Err(Error::ReadOnlyVariable);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let text = if start == 0 {
+        Cow::Borrowed(text)
+    } else {
+        rewritten.push_str(&text[start..]);
+        Cow::Owned(rewritten)
+    };
+    Ok(References { text, positional })
 }
 
 fn compare_values(left: &str, op: CompareOp, right: &str) -> bool {
-    let left_trim = left.trim();
-    let right_trim = right.trim();
-    let ordering = match (left_trim.parse::<i128>(), right_trim.parse::<i128>()) {
+    let a = left.trim();
+    let b = right.trim();
+    let ord = match (a.parse::<i128>(), b.parse::<i128>()) {
         (Ok(a), Ok(b)) => a.cmp(&b),
-        _ => match (left_trim.parse::<f64>(), right_trim.parse::<f64>()) {
+        _ => match (a.parse::<f64>(), b.parse::<f64>()) {
             (Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => {
                 a.partial_cmp(&b).unwrap_or_else(|| left.cmp(right))
             }
@@ -1871,134 +1604,40 @@ fn compare_values(left: &str, op: CompareOp, right: &str) -> bool {
         },
     };
     match op {
-        CompareOp::Eq => ordering.is_eq(),
-        CompareOp::Ne => !ordering.is_eq(),
-        CompareOp::Lt => ordering.is_lt(),
-        CompareOp::Le => ordering.is_le(),
-        CompareOp::Gt => ordering.is_gt(),
-        CompareOp::Ge => ordering.is_ge(),
+        CompareOp::Eq => ord.is_eq(),
+        CompareOp::Ne => !ord.is_eq(),
+        CompareOp::Lt => ord.is_lt(),
+        CompareOp::Le => !ord.is_gt(),
+        CompareOp::Gt => ord.is_gt(),
+        CompareOp::Ge => !ord.is_lt(),
     }
 }
 
-fn is_assignment_word(word: &Word) -> bool {
-    let Some(WordPart::Expandable(text)) = word.parts.first() else {
-        return false;
-    };
-    let Some((name, _)) = text.split_once('=') else {
-        return false;
-    };
-    let mut chars = name.chars();
-    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+fn charge_word(bytes: usize, word: &str) -> Result<usize, Error> {
+    bytes
+        .checked_add(word.len().saturating_add(1))
+        .filter(|&total| total <= INTERMEDIATE_LIMIT)
+        .ok_or(Error::IntermediateLimit)
 }
 
-fn leading_assignment_count(words: &[Word]) -> usize {
-    words
-        .iter()
-        .take_while(|word| is_assignment_word(word))
-        .count()
-}
-
-/// Maps a program that could not be started to the status POSIX shells report: `127` when the
-/// program does not exist and `126` when it exists but cannot be executed.
-///
-/// Returns `None` for every other failure, so timeouts, output limits, wait failures, and signals
-/// stay script errors.
-fn unstartable_program_code(error: &neotales_exec::Error) -> Option<i32> {
-    match error {
-        neotales_exec::Error::NotFound { .. } => Some(127),
-        neotales_exec::Error::Spawn { source, .. } => match source.kind() {
-            std::io::ErrorKind::NotFound => Some(127),
-            std::io::ErrorKind::PermissionDenied => Some(126),
-            _ => None,
-        },
-        _ => None,
+fn append_text(to: &mut String, text: &str) -> Result<(), Error> {
+    if text.len() > INTERMEDIATE_LIMIT.saturating_sub(to.len()) {
+        return Err(Error::IntermediateLimit);
     }
+    to.push_str(text);
+    Ok(())
 }
 
-fn is_builtin(program: &str) -> bool {
-    matches!(
-        program,
-        "export"
-            | "dotenv"
-            | "unset"
-            | "cd"
-            | "pwd"
-            | "cwd"
-            | "pushd"
-            | "popd"
-            | "exit"
-            | "return"
-            | "true"
-            | "false"
-    )
+fn read_text(path: &Path, cap: usize, limits: &Limits) -> Result<String, Error> {
+    limits.check()?;
+    let file = File::open(path).map_err(io_error)?;
+    let bytes = read_bounded(file, cap, limits)?;
+    String::from_utf8(bytes).map_err(|_| io_error(io::ErrorKind::InvalidData.into()))
 }
 
-fn open_write_target(path: &Path, append: bool) -> Result<File, Error> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true);
-    if append {
-        options.append(true);
-    } else {
-        options.truncate(true);
-    }
-    options.open(path).map_err(|source| Error::Io {
-        path: Some(path.to_path_buf()),
-        source,
+fn split_lines(bytes: &[u8]) -> impl Iterator<Item = String> {
+    bytes.split_inclusive(|&byte| byte == b'\n').map(|line| {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)).into_owned()
     })
-}
-
-fn write_redirect_targets(targets: &[(PathBuf, bool)], bytes: &[u8]) -> Result<(), Error> {
-    let Some((last, preceding)) = targets.split_last() else {
-        return Ok(());
-    };
-    for (path, append) in preceding {
-        let _ = open_write_target(path, *append)?;
-    }
-    let mut file = open_write_target(&last.0, last.1)?;
-    file.write_all(bytes).map_err(|source| Error::Io {
-        path: Some(last.0.clone()),
-        source,
-    })
-}
-
-fn pipe_bytes_to_stdio(bytes: Vec<u8>) -> Result<(Stdio, JoinHandle<()>), Error> {
-    let (reader, mut writer) =
-        std::io::pipe().map_err(|source| Error::Io { path: None, source })?;
-    let handle = thread::Builder::new()
-        .spawn(move || {
-            let _ = writer.write_all(&bytes);
-        })
-        .map_err(|source| Error::Io { path: None, source })?;
-    Ok((Stdio::from(reader), handle))
-}
-
-fn read_script_file(path: &Path) -> Result<String, Error> {
-    std::fs::read_to_string(path).map_err(|source| Error::Io {
-        path: Some(path.to_path_buf()),
-        source,
-    })
-}
-
-fn split_lines(bytes: &[u8]) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'\n' {
-            lines.push(strip_cr(&bytes[start..index]));
-            start = index + 1;
-        }
-    }
-    if start < bytes.len() {
-        lines.push(strip_cr(&bytes[start..]));
-    }
-    lines
-}
-
-fn strip_cr(bytes: &[u8]) -> String {
-    let bytes = match bytes.last() {
-        Some(b'\r') => &bytes[..bytes.len() - 1],
-        _ => bytes,
-    };
-    String::from_utf8_lossy(bytes).into_owned()
 }

@@ -3,7 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::sync::Once;
 
-use neotales_exec::{Command, Executable, register};
+use neotales_exec::{Command, Executable, register_if_absent};
 
 use crate::common;
 
@@ -15,20 +15,16 @@ static REGISTER: Once = Once::new();
 
 fn ensure_registered() {
     REGISTER.call_once(|| {
-        register(
-            NAME,
-            Executable {
-                name: NAME.to_owned(),
-                variable: VARIABLE.to_owned(),
-                windows: vec!["${ProgramFiles}\\dart-sdk\\bin\\dart.exe".to_owned()],
-                linux: vec![
-                    "/usr/bin/dart".to_owned(),
-                    "/usr/lib/dart/bin/dart".to_owned(),
-                    "/usr/local/bin/dart".to_owned(),
-                ],
-                ..Executable::default()
-            },
-        );
+        register_if_absent(NAME, {
+            let mut executable = Executable::new(NAME).variable(VARIABLE);
+            executable.windows = vec!["${ProgramFiles}\\dart-sdk\\bin\\dart.exe".to_owned()];
+            executable.linux = vec![
+                "/usr/bin/dart".to_owned(),
+                "/usr/lib/dart/bin/dart".to_owned(),
+                "/usr/local/bin/dart".to_owned(),
+            ];
+            executable
+        });
     });
 }
 
@@ -43,11 +39,17 @@ pub fn new<'a>(args: impl IntoIterator<Item = &'a str>) -> Command {
 }
 
 /// Builds `dart run <path> <args>`.
-pub fn file<'a>(path: &str, args: impl IntoIterator<Item = &'a str>) -> Command {
-    file_with(
+///
+/// # Errors
+///
+/// This constructor currently has no failure cases.
+pub fn file<'a>(path: &str, args: impl IntoIterator<Item = &'a str>) -> std::io::Result<Command> {
+    let normalized = common::file_path(path);
+    let path = normalized.as_ref();
+    Ok(file_with(
         OsStr::new(path),
         args.into_iter().map(OsString::from).collect(),
-    )
+    ))
 }
 
 fn file_with(path: &OsStr, args: Vec<OsString>) -> Command {
@@ -58,8 +60,8 @@ fn file_with(path: &OsStr, args: Vec<OsString>) -> Command {
 
 /// Writes `script` to a private `.dart` file and builds `dart run <file> <args>`.
 ///
-/// Dart has no stable eval flag, so the source is materialised before the run. The file is left in
-/// place, and the path is recorded on the command for [`Command::temp_file`].
+/// File mode also supports SDKs without `dart run -e`. The command owns the
+/// file and private directory; [`Command::temp_file`] exposes the path.
 ///
 /// # Errors
 ///
@@ -70,10 +72,10 @@ pub fn inline<'a>(
 ) -> std::io::Result<Command> {
     let path = common::temp_file(script, "dart")?;
     let command = file_with(
-        path.as_os_str(),
+        path.path().as_os_str(),
         args.into_iter().map(OsString::from).collect(),
     );
-    Ok(command.with_temp_file(path))
+    Ok(path.attach(command))
 }
 
 /// Runs `text` as a file when it is one line ending in `.dart`, and inline otherwise.
@@ -83,7 +85,7 @@ pub fn inline<'a>(
 /// Returns the I/O error from [`inline()`] when the source has to be written.
 pub fn script<'a>(text: &str, args: impl IntoIterator<Item = &'a str>) -> std::io::Result<Command> {
     match common::script_file(text, &EXTENSIONS) {
-        Some(path) => Ok(file(path, args)),
+        Some(path) => file(path, args),
         None => inline(text, args),
     }
 }

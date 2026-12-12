@@ -6,6 +6,7 @@ use std::time::Duration;
 
 /// How a captured stream behaves when it exceeds `max_output_bytes`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum OutputLimitPolicy {
     /// Retain up to `max_output_bytes` per stream and drain/discard excess bytes until exit,
     /// recording `stdout_truncated` / `stderr_truncated`.
@@ -21,9 +22,13 @@ pub enum OutputLimitPolicy {
 ///
 /// Global defaults are resolved at execution time by [`Command::output`](crate::Command::output),
 /// [`Command::exec`](crate::Command::exec), [`Command::run`](crate::Command::run),
-/// [`Command::quiet`](crate::Command::quiet), and [`Pipeline`](crate::Pipeline) execution methods
+/// [`Command::quiet`](crate::Command::quiet), [`Command::status`](crate::Command::status), and
+/// [`Pipeline`](crate::Pipeline) execution methods
 /// ([`Command::spawn`](crate::Command::spawn) returns a raw [`std::process::Child`] and only
-/// fires logging hooks). Per-command and per-pipeline setters always override global defaults,
+/// fires logging hooks). Per-command setters override their base defaults; a pipeline reduces the
+/// stage policies before applying its own explicit overrides. Use
+/// [`Command::with_defaults`](crate::Command::with_defaults) or
+/// [`Pipeline::with_defaults`](crate::Pipeline::with_defaults) to supply a caller-owned snapshot,
 /// and [`Command::ignore_defaults`](crate::Command::ignore_defaults) or
 /// [`Pipeline::ignore_defaults`](crate::Pipeline::ignore_defaults) opts out completely.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -137,6 +142,9 @@ pub fn defaults() -> CommandDefaults {
 }
 
 /// Replaces the application-wide [`CommandDefaults`] and returns the previous value.
+///
+/// Use this for startup configuration. To apply a policy without changing other callers'
+/// defaults, pass a snapshot to [`Command::with_defaults`](crate::Command::with_defaults).
 pub fn set_defaults(new_defaults: CommandDefaults) -> CommandDefaults {
     let mut guard = DEFAULTS.lock().unwrap_or_else(PoisonError::into_inner);
     std::mem::replace(&mut *guard, new_defaults)
@@ -163,6 +171,90 @@ impl<T: Copy> Override<T> {
             Self::Inherit => default,
             Self::Clear => None,
             Self::Set(value) => Some(value),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ExecutionOverrides {
+    max_output_bytes: Override<usize>,
+    output_limit_policy: Option<OutputLimitPolicy>,
+    isolate_process_tree: Option<bool>,
+    timeout: Override<Duration>,
+    base: Option<CommandDefaults>,
+    ignore_defaults: bool,
+}
+
+impl ExecutionOverrides {
+    pub(crate) const fn limit(&mut self, limit: Option<usize>) {
+        self.max_output_bytes = match limit {
+            Some(limit) => Override::Set(limit),
+            None => Override::Clear,
+        };
+    }
+
+    pub(crate) const fn policy(&mut self, policy: OutputLimitPolicy) {
+        self.output_limit_policy = Some(policy);
+    }
+
+    pub(crate) const fn isolate(&mut self, isolate: bool) {
+        self.isolate_process_tree = Some(isolate);
+    }
+
+    pub(crate) const fn timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout = match timeout {
+            Some(timeout) => Override::Set(timeout),
+            None => Override::Clear,
+        };
+    }
+
+    pub(crate) const fn ignore_defaults(&mut self) {
+        self.ignore_defaults = true;
+    }
+
+    pub(crate) const fn with_defaults(&mut self, defaults: CommandDefaults) {
+        self.base = Some(defaults);
+    }
+
+    pub(crate) fn base(self, fallback: CommandDefaults) -> CommandDefaults {
+        if self.ignore_defaults {
+            CommandDefaults::new()
+        } else {
+            self.base.unwrap_or(fallback)
+        }
+    }
+
+    pub(crate) fn apply(self, base: CommandDefaults) -> CommandDefaults {
+        CommandDefaults {
+            max_output_bytes: self.max_output_bytes.resolve(base.max_output_bytes),
+            output_limit_policy: self.output_limit_policy.unwrap_or(base.output_limit_policy),
+            isolate_process_tree: self
+                .isolate_process_tree
+                .unwrap_or(base.isolate_process_tree),
+            timeout: self.timeout.resolve(base.timeout),
+        }
+    }
+}
+
+impl CommandDefaults {
+    pub(crate) fn reduce(self, other: Self) -> Self {
+        fn minimum<T: Ord>(left: Option<T>, right: Option<T>) -> Option<T> {
+            match (left, right) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(value), None) | (None, Some(value)) => Some(value),
+                (None, None) => None,
+            }
+        }
+
+        Self {
+            max_output_bytes: minimum(self.max_output_bytes, other.max_output_bytes),
+            output_limit_policy: if other.output_limit_policy == OutputLimitPolicy::Abort {
+                OutputLimitPolicy::Abort
+            } else {
+                self.output_limit_policy
+            },
+            isolate_process_tree: self.isolate_process_tree || other.isolate_process_tree,
+            timeout: minimum(self.timeout, other.timeout),
         }
     }
 }

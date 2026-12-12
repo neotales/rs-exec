@@ -3,12 +3,12 @@
 use std::ffi::OsString;
 use std::sync::Once;
 
-use neotales_exec::{Command, Executable, register};
+use neotales_exec::{Command, Executable, register_if_absent};
 
 use crate::common;
 
 const NAME: &str = "pwsh";
-const SCRIPT_ARGS: [&str; 4] = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass"];
+const SCRIPT_ARGS: [&str; 2] = ["-NoLogo", "-NoProfile"];
 
 #[cfg(windows)]
 const VARIABLE: &str = "RUN_WIN_PWSH_EXE";
@@ -19,20 +19,16 @@ static REGISTER: Once = Once::new();
 
 fn ensure_registered() {
     REGISTER.call_once(|| {
-        register(
-            NAME,
-            Executable {
-                name: NAME.to_owned(),
-                variable: VARIABLE.to_owned(),
-                windows: vec![
-                    "${ProgramFiles}\\PowerShell\\7\\pwsh.exe".to_owned(),
-                    "%ProgramFiles(x86)%\\PowerShell\\7\\pwsh.exe".to_owned(),
-                    "${SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_owned(),
-                ],
-                linux: vec!["/bin/pwsh".to_owned(), "/usr/bin/pwsh".to_owned()],
-                ..Executable::default()
-            },
-        );
+        register_if_absent(NAME, {
+            let mut executable = Executable::new(NAME).variable(VARIABLE);
+            executable.windows = vec![
+                "${ProgramFiles}\\PowerShell\\7\\pwsh.exe".to_owned(),
+                "%ProgramFiles(x86)%\\PowerShell\\7\\pwsh.exe".to_owned(),
+                "${SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_owned(),
+            ];
+            executable.linux = vec!["/bin/pwsh".to_owned(), "/usr/bin/pwsh".to_owned()];
+            executable
+        });
     });
 }
 
@@ -46,50 +42,89 @@ pub fn new<'a>(args: impl IntoIterator<Item = &'a str>) -> Command {
     build(args.into_iter().map(OsString::from).collect())
 }
 
-/// Builds `pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File <path> <args>`.
-pub fn file<'a>(path: &str, args: impl IntoIterator<Item = &'a str>) -> Command {
+/// Builds `pwsh -NoLogo -NoProfile -File <path> <args>`.
+///
+/// # Errors
+///
+/// This constructor currently has no failure cases.
+pub fn file<'a>(path: &str, args: impl IntoIterator<Item = &'a str>) -> std::io::Result<Command> {
+    let normalized = common::file_path(path);
+    let path = normalized.as_ref();
     file_with_shell_args(path, SCRIPT_ARGS, args)
 }
 
 /// Builds `pwsh <shell_args> -File <path> <args>`.
 ///
-/// `shell_args` replaces the default `-NoLogo -NoProfile -ExecutionPolicy Bypass` prefix, and an empty list
+/// `shell_args` replaces the default `-NoLogo -NoProfile` prefix, and an empty list
 /// means no prefix; [`file()`] is the default shape.
-pub fn file_with_shell_args<'a, S, A>(path: &str, shell_args: S, args: A) -> Command
+/// On Windows, include `-ExecutionPolicy` followed by `Bypass` to opt in to bypass.
+/// Values after the path are subject to PowerShell script parameter binding.
+///
+/// # Errors
+///
+/// This constructor currently has no failure cases.
+pub fn file_with_shell_args<'a, S, A>(
+    path: &str,
+    shell_args: S,
+    args: A,
+) -> std::io::Result<Command>
 where
     S: IntoIterator<Item = &'a str>,
     A: IntoIterator<Item = &'a str>,
 {
+    let normalized = common::file_path(path);
+    let path = normalized.as_ref();
     let mut all: Vec<OsString> = shell_args.into_iter().map(OsString::from).collect();
     all.push("-File".into());
     all.push(path.into());
     all.extend(args.into_iter().map(OsString::from));
-    build(all)
+    Ok(build(all))
 }
 
-/// Builds `pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -Command <script> <args>`.
-pub fn inline<'a>(script: &str, args: impl IntoIterator<Item = &'a str>) -> Command {
+/// Writes source to a private file and builds `pwsh -NoLogo -NoProfile -File <file> <args>`.
+///
+/// # Errors
+///
+/// Returns an I/O error if the private source file cannot be created or written.
+pub fn inline<'a>(
+    script: &str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<Command> {
     inline_with_shell_args(script, SCRIPT_ARGS, args)
 }
 
-/// Builds `pwsh <shell_args> -Command <script> <args>`.
+/// Writes source to a private file and builds `pwsh <shell_args> -File <file> <args>`.
 ///
-/// `shell_args` replaces the default `-NoLogo -NoProfile -ExecutionPolicy Bypass` prefix, and an empty list
+/// `shell_args` replaces the default `-NoLogo -NoProfile` prefix, and an empty list
 /// means no prefix; [`inline()`] is the default shape.
-pub fn inline_with_shell_args<'a, S, A>(script: &str, shell_args: S, args: A) -> Command
+/// Script arguments use native PowerShell parameter binding.
+///
+/// # Errors
+///
+/// Returns an I/O error if the private source file cannot be created or written.
+pub fn inline_with_shell_args<'a, S, A>(
+    script: &str,
+    shell_args: S,
+    args: A,
+) -> std::io::Result<Command>
 where
     S: IntoIterator<Item = &'a str>,
     A: IntoIterator<Item = &'a str>,
 {
+    let path = common::temp_file(script, "ps1")?;
     let mut all: Vec<OsString> = shell_args.into_iter().map(OsString::from).collect();
-    all.push("-Command".into());
-    all.push(script.into());
+    all.push("-File".into());
+    all.push(path.path().as_os_str().to_owned());
     all.extend(args.into_iter().map(OsString::from));
-    build(all)
+    Ok(path.attach(build(all)))
 }
 
 /// Runs `text` as a file when it is one line ending in `.ps1`, and inline otherwise.
-pub fn script<'a>(text: &str, args: impl IntoIterator<Item = &'a str>) -> Command {
+///
+/// # Errors
+///
+/// Returns an I/O error if the private source file cannot be created or written.
+pub fn script<'a>(text: &str, args: impl IntoIterator<Item = &'a str>) -> std::io::Result<Command> {
     match common::script_file(text, &[".ps1"]) {
         Some(path) => file(path, args),
         None => inline(text, args),

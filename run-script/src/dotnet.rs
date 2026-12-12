@@ -1,10 +1,10 @@
 //! .NET commands.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Once;
 
-use neotales_exec::{Command, Executable, register};
+use neotales_exec::{Command, Executable, register_if_absent};
 
 use crate::common;
 
@@ -22,27 +22,23 @@ static REGISTER: Once = Once::new();
 
 fn ensure_registered() {
     REGISTER.call_once(|| {
-        register(
-            NAME,
-            Executable {
-                name: NAME.to_owned(),
-                variable: VARIABLE.to_owned(),
-                windows: vec![
-                    "${HOME}\\.dotnet\\dotnet.exe".to_owned(),
-                    "${LOCALAPPDATA}\\dotnet\\dotnet.exe".to_owned(),
-                    "${ProgramFiles}\\dotnet\\dotnet.exe".to_owned(),
-                    "%ProgramFiles(x86)%\\dotnet\\dotnet.exe".to_owned(),
-                ],
-                linux: vec![
-                    "$HOME/.dotnet/dotnet".to_owned(),
-                    "$HOME/.local/share/dotnet/dotnet".to_owned(),
-                    "/usr/local/bin/dotnet".to_owned(),
-                    "/usr/bin/dotnet".to_owned(),
-                    "/bin/dotnet".to_owned(),
-                ],
-                ..Executable::default()
-            },
-        );
+        register_if_absent(NAME, {
+            let mut executable = Executable::new(NAME).variable(VARIABLE);
+            executable.windows = vec![
+                "${HOME}\\.dotnet\\dotnet.exe".to_owned(),
+                "${LOCALAPPDATA}\\dotnet\\dotnet.exe".to_owned(),
+                "${ProgramFiles}\\dotnet\\dotnet.exe".to_owned(),
+                "%ProgramFiles(x86)%\\dotnet\\dotnet.exe".to_owned(),
+            ];
+            executable.linux = vec![
+                "$HOME/.dotnet/dotnet".to_owned(),
+                "$HOME/.local/share/dotnet/dotnet".to_owned(),
+                "/usr/local/bin/dotnet".to_owned(),
+                "/usr/bin/dotnet".to_owned(),
+                "/bin/dotnet".to_owned(),
+            ];
+            executable
+        });
     });
 }
 
@@ -61,30 +57,40 @@ pub fn new<'a>(args: impl IntoIterator<Item = &'a str>) -> Command {
 /// `.cs` and `.csx` become `dotnet run --file <path> -- <args>`, `.dll` and `.exe` become
 /// `dotnet <path> <args>`, and everything else becomes `dotnet run --project <path> -- <args>`.
 /// The `--` separator is left out when there are no program arguments.
-pub fn file<'a>(path: &str, args: impl IntoIterator<Item = &'a str>) -> Command {
-    let extension = Path::new(path)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or_default();
-    let args: Vec<&str> = args.into_iter().collect();
-
-    match extension {
-        "cs" | "csx" => with_separator(&["run", "--file", path], &args),
-        "dll" | "exe" => {
-            let mut all: Vec<OsString> = vec![path.into()];
-            all.extend(args.into_iter().map(OsString::from));
-            build(all)
-        }
-        _ => with_separator(&["run", "--project", path], &args),
-    }
+/// The SDK can restore dependencies and use the project's launch profile.
+///
+/// # Errors
+///
+/// This constructor currently has no failure cases.
+pub fn file<'a>(
+    path: impl AsRef<Path>,
+    args: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<Command> {
+    let path = common::native_file_path(path.as_ref());
+    let extension = path.extension().and_then(OsStr::to_str).unwrap_or_default();
+    let route = match extension {
+        "cs" | "csx" => Some("--file"),
+        "dll" | "exe" => None,
+        _ => Some("--project"),
+    };
+    Ok(file_command(path.as_ref(), route, args))
 }
 
-fn with_separator(prefix: &[&str], args: &[&str]) -> Command {
-    let mut all: Vec<OsString> = prefix.iter().copied().map(OsString::from).collect();
-    if !args.is_empty() {
-        all.push("--".into());
-        all.extend(args.iter().copied().map(OsString::from));
+fn file_command<'a>(
+    path: &Path,
+    route: Option<&str>,
+    args: impl IntoIterator<Item = &'a str>,
+) -> Command {
+    let mut all = Vec::new();
+    if let Some(route) = route {
+        all.extend(["run".into(), route.into()]);
     }
+    all.push(path.as_os_str().to_owned());
+    let mut args = args.into_iter().peekable();
+    if route.is_some() && args.peek().is_some() {
+        all.push("--".into());
+    }
+    all.extend(args.map(OsString::from));
     build(all)
 }
 
@@ -94,7 +100,7 @@ fn with_separator(prefix: &[&str], args: &[&str]) -> Command {
 /// On Windows privacy relies on the per-user `LocalAppData` directory and reparse-point refusal,
 /// not a custom ACL.
 ///
-/// The file is left in place, and the path is recorded on the command for [`Command::temp_file`].
+/// The command owns the file and private directory; [`Command::temp_file`] exposes the path.
 ///
 /// # Errors
 ///
@@ -104,8 +110,8 @@ pub fn inline<'a>(
     args: impl IntoIterator<Item = &'a str>,
 ) -> std::io::Result<Command> {
     let path = common::temp_file(script, "cs")?;
-    let argument = path.to_string_lossy().into_owned();
-    Ok(file(&argument, args).with_temp_file(path))
+    let command = file_command(path.path(), Some("--file"), args);
+    Ok(path.attach(command))
 }
 
 /// Runs `text` as a file when it is one line ending in a known .NET extension, and inline
@@ -116,7 +122,7 @@ pub fn inline<'a>(
 /// Returns the I/O error from [`inline()`] when the source has to be written.
 pub fn script<'a>(text: &str, args: impl IntoIterator<Item = &'a str>) -> std::io::Result<Command> {
     match common::script_file(text, &EXTENSIONS) {
-        Some(path) => Ok(file(path, args)),
+        Some(path) => file(path, args),
         None => inline(text, args),
     }
 }

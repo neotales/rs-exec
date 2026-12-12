@@ -31,10 +31,11 @@ ignore = []
 allow = [
   "MIT",
   "Apache-2.0",
-  "BSD-3-Clause",
-  "ISC",
   "Unicode-3.0",
-  "Zlib",
+]
+exceptions = [
+  # dirs-sys uses this MPL-2.0 extension trait; the allowance is crate-local.
+  { name = "option-ext", version = "=0.2.0", allow = ["MPL-2.0"] },
 ]
 
 [bans]

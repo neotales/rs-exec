@@ -1,0 +1,526 @@
+//! Owns all live children and reader threads, including on unwind during startup.
+
+use std::io::{self, Read};
+use std::process::{Child, ChildStdout, Command as ProcessCommand, ExitStatus};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use process_wrap::std::{ChildWrapper, CommandWrap};
+
+use crate::command::Command;
+use crate::defaults::{CommandDefaults, OutputLimitPolicy};
+use crate::error::{Error, OutputStream};
+
+const RESOLUTION: Duration = Duration::from_millis(2);
+const CLEANUP_GRACE: Duration = Duration::from_millis(250);
+
+enum ChildProcess {
+    Plain(Child),
+    Wrapped(Box<dyn ChildWrapper>),
+}
+
+impl ChildProcess {
+    fn spawn(mut command: ProcessCommand, isolate: bool) -> io::Result<Self> {
+        if !isolate {
+            return command.spawn().map(Self::Plain);
+        }
+        let mut wrapped = CommandWrap::from(command);
+        #[cfg(unix)]
+        wrapped.wrap(process_wrap::std::ProcessGroup::leader());
+        #[cfg(windows)]
+        wrapped.wrap(process_wrap::std::JobObject);
+        wrapped.spawn().map(Self::Wrapped)
+    }
+
+    fn child(&mut self) -> &mut dyn ChildWrapper {
+        match self {
+            Self::Plain(child) => child,
+            Self::Wrapped(child) => child.as_mut(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Capture {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) truncated: bool,
+}
+
+enum ReaderError {
+    Io(io::Error),
+    Overflow(usize),
+}
+
+type Worker = JoinHandle<Result<Capture, ReaderError>>;
+
+#[derive(Default)]
+struct Reader {
+    worker: Option<Worker>,
+    capture: Capture,
+}
+
+impl Reader {
+    fn collect(&mut self, stage: &Command, stream: OutputStream) -> Result<(), Error> {
+        if !self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Ok(());
+        }
+        let result = self.worker.take().expect("worker is finished").join();
+        let program = || stage.get_program().to_os_string();
+        self.capture = match result {
+            Ok(Ok(capture)) => capture,
+            Ok(Err(ReaderError::Overflow(limit))) => {
+                return Err(Error::OutputTooLarge {
+                    program: program(),
+                    stream,
+                    limit,
+                });
+            }
+            Ok(Err(ReaderError::Io(source))) => {
+                return Err(Error::Capture {
+                    program: program(),
+                    stream,
+                    source,
+                });
+            }
+            Err(_) => {
+                return Err(Error::Capture {
+                    program: program(),
+                    stream,
+                    source: io::Error::other("pipe reader panicked"),
+                });
+            }
+        };
+        Ok(())
+    }
+
+    fn stop_if_finished(&mut self) -> bool {
+        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            let _ = self.worker.take().expect("worker is finished").join();
+        }
+        self.worker.is_none()
+    }
+}
+
+struct ChildStage {
+    process: ChildProcess,
+    status: Option<ExitStatus>,
+    stdout: Reader,
+    stderr: Reader,
+    signalled: bool,
+}
+
+impl ChildStage {
+    fn ready(&self) -> bool {
+        self.status.is_some() && self.stdout.worker.is_none() && self.stderr.worker.is_none()
+    }
+
+    fn signal(&mut self) {
+        if self.signalled {
+            return;
+        }
+        // Even a reaped group leader may have descendants holding pipe handles. On Windows
+        // terminate the entire job explicitly: the std process-wrap job does not kill on close.
+        if self.status.is_none() || matches!(self.process, ChildProcess::Wrapped(_)) {
+            let signal = self.process.child().start_kill();
+            self.signalled = !signal.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted);
+        } else {
+            self.signalled = true;
+        }
+    }
+}
+
+pub(crate) struct FinishedStage {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Capture,
+    pub(crate) stderr: Capture,
+}
+
+pub(crate) struct Supervisor {
+    children: Vec<ChildStage>,
+    config: CommandDefaults,
+    started: Instant,
+    cancelled: Arc<AtomicBool>,
+    discard_capture: bool,
+    armed: bool,
+}
+
+impl Supervisor {
+    pub(crate) fn new(
+        count: usize,
+        config: CommandDefaults,
+        started: Instant,
+        discard_capture: bool,
+    ) -> Self {
+        Self {
+            children: Vec::with_capacity(count),
+            config,
+            started,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            discard_capture,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn check(&mut self, stages: &[Command], current: usize) -> Result<(), Error> {
+        if let Some(duration) = self.config.get_timeout()
+            && self.started.elapsed() >= duration
+        {
+            return Err(Error::TimedOut {
+                program: stages[current].get_program().to_os_string(),
+                duration,
+            });
+        }
+        for (child, stage) in self.children.iter_mut().zip(stages) {
+            child.stdout.collect(stage, OutputStream::Stdout)?;
+            child.stderr.collect(stage, OutputStream::Stderr)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn spawn(
+        &mut self,
+        command: ProcessCommand,
+        stage: &Command,
+        last: bool,
+    ) -> Result<Option<ChildStdout>, Error> {
+        let policy = self.config.get_output_limit_policy();
+        let limit = self.config.get_max_output_bytes();
+        let abort = !self.discard_capture && limit.is_some() && policy == OutputLimitPolicy::Abort;
+        let isolate =
+            self.config.get_isolate_process_tree() || self.config.get_timeout().is_some() || abort;
+        let program = || stage.get_program().to_os_string();
+        let process = ChildProcess::spawn(command, isolate).map_err(|source| Error::Spawn {
+            program: program(),
+            source,
+        })?;
+        // Register the process before closing I/O or creating any worker.
+        self.children.push(ChildStage {
+            process,
+            status: None,
+            stdout: Reader::default(),
+            stderr: Reader::default(),
+            signalled: false,
+        });
+        let child_stage = self.children.last_mut().expect("child just registered");
+        let child = child_stage.process.child();
+        drop(child.stdin().take());
+        let stdout = child.stdout().take();
+        let stderr = child.stderr().take();
+        let config = ReadConfig {
+            limit,
+            policy,
+            discard: self.discard_capture,
+        };
+        let capture_error = |stream| {
+            move |source| Error::Capture {
+                program: program(),
+                stream,
+                source,
+            }
+        };
+        if let Some(stderr) = stderr {
+            child_stage.stderr.worker = Some(
+                spawn_reader(stderr, config, &self.cancelled)
+                    .map_err(capture_error(OutputStream::Stderr))?,
+            );
+        }
+        if !last {
+            return Ok(stdout);
+        }
+        if let Some(stdout) = stdout {
+            child_stage.stdout.worker = Some(
+                spawn_reader(stdout, config, &self.cancelled)
+                    .map_err(capture_error(OutputStream::Stdout))?,
+            );
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn wait(&mut self, stages: &[Command]) -> Result<Vec<FinishedStage>, Error> {
+        // Check fast commands promptly, then back off for long-running processes.
+        let mut interval = Duration::from_micros(100);
+        loop {
+            let pending = self.children.iter().position(|child| !child.ready());
+            self.check(stages, pending.unwrap_or(stages.len() - 1))?;
+            for (child, stage) in self.children.iter_mut().zip(stages) {
+                if child.status.is_none() {
+                    match child.process.child().try_wait() {
+                        Ok(status) => child.status = status,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                        Err(source) => {
+                            return Err(Error::Wait {
+                                program: stage.get_program().to_os_string(),
+                                source,
+                            });
+                        }
+                    }
+                }
+            }
+            if self.children.iter().all(ChildStage::ready) {
+                self.check(stages, stages.len() - 1)?;
+                self.armed = false;
+                return Ok(self
+                    .children
+                    .drain(..)
+                    .map(|child| FinishedStage {
+                        status: child.status.expect("child has been reaped"),
+                        stdout: child.stdout.capture,
+                        stderr: child.stderr.capture,
+                    })
+                    .collect());
+            }
+            let delay = self.config.get_timeout().map_or(interval, |duration| {
+                interval.min(duration.saturating_sub(self.started.elapsed()))
+            });
+            thread::sleep(delay);
+            interval = RESOLUTION.min(interval * 2);
+        }
+    }
+
+    pub(crate) fn stop(&mut self) -> bool {
+        self.armed = false;
+        let started = Instant::now();
+        // First send termination to every stage. No reaping or joining until all have been
+        // signalled (or, on EINTR, attempted). Cancelling readers then closes their pipe ends.
+        for child in &mut self.children {
+            child.signal();
+        }
+        self.cancelled.store(true, Ordering::Release);
+        loop {
+            let mut finished = true;
+            for child in &mut self.children {
+                child.signal();
+                if child.status.is_none() {
+                    child.status = child.process.child().try_wait().ok().flatten();
+                }
+                finished &= child.status.is_some();
+                finished &= child.stdout.stop_if_finished();
+                finished &= child.stderr.stop_if_finished();
+            }
+            if finished {
+                return true;
+            }
+            let remaining = CLEANUP_GRACE.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                // Do not block the caller on an unresponsive OS process. Retry reap off the
+                // caller's thread.
+                let children = std::mem::take(&mut self.children);
+                let _ = thread::Builder::new().spawn(move || {
+                    for mut child in children {
+                        if child.status.is_none() {
+                            while child
+                                .process
+                                .child()
+                                .wait()
+                                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+                            {
+                            }
+                        }
+                    }
+                });
+                return false;
+            }
+            thread::sleep(RESOLUTION.min(remaining));
+        }
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReadConfig {
+    limit: Option<usize>,
+    policy: OutputLimitPolicy,
+    discard: bool,
+}
+
+#[cfg(unix)]
+trait PipeRead: Read + Send + std::os::fd::AsFd + 'static {}
+#[cfg(unix)]
+impl<T: Read + Send + std::os::fd::AsFd + 'static> PipeRead for T {}
+#[cfg(windows)]
+trait PipeRead: Read + Send + std::os::windows::io::AsHandle + 'static {}
+#[cfg(windows)]
+impl<T: Read + Send + std::os::windows::io::AsHandle + 'static> PipeRead for T {}
+#[cfg(not(any(unix, windows)))]
+trait PipeRead: Read + Send + 'static {}
+#[cfg(not(any(unix, windows)))]
+impl<T: Read + Send + 'static> PipeRead for T {}
+
+fn spawn_reader(
+    reader: impl PipeRead,
+    config: ReadConfig,
+    cancelled: &Arc<AtomicBool>,
+) -> io::Result<Worker> {
+    let cancelled = Arc::clone(cancelled);
+    thread::Builder::new().spawn(move || read_pipe(reader, config, &cancelled))
+}
+
+fn read_pipe(
+    mut reader: impl PipeRead,
+    config: ReadConfig,
+    cancelled: &AtomicBool,
+) -> Result<Capture, ReaderError> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        while !cancelled.load(Ordering::Acquire) {
+            let result = (|| {
+                let flags = OFlag::from_bits_retain(fcntl(&reader, FcntlArg::F_GETFL)?);
+                fcntl(&reader, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))
+            })();
+            match result {
+                Ok(_) => break,
+                Err(nix::errno::Errno::EINTR) => (),
+                Err(error) => return Err(ReaderError::Io(error.into())),
+            }
+        }
+    }
+    let mut output = Capture::default();
+    let mut chunk = [0; 8192];
+    while !cancelled.load(Ordering::Acquire) {
+        let bytes = match read_chunk(&mut reader, &mut chunk) {
+            Ok(0) => break,
+            Ok(count) => &chunk[..count],
+            #[cfg(unix)]
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                use nix::poll::{PollFd, PollFlags, poll};
+                let mut fds = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, 20_u16) {
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+                    Err(error) => return Err(ReaderError::Io(error.into())),
+                }
+            }
+            #[cfg(windows)]
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(RESOLUTION);
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(ReaderError::Io(error)),
+        };
+        if config.discard {
+            continue;
+        }
+        if let Some(limit) = config.limit {
+            let keep = bytes.len().min(limit - output.bytes.len());
+            if bytes.len() != keep {
+                if config.policy == OutputLimitPolicy::Abort {
+                    return Err(ReaderError::Overflow(limit));
+                }
+                output.truncated = true;
+            }
+            let len = output.bytes.len();
+            let capacity = output.bytes.capacity();
+            if len + keep > capacity {
+                let target = capacity.saturating_mul(2).max(len + keep).min(limit);
+                output.bytes.reserve_exact(target - len);
+            }
+            output.bytes.extend_from_slice(&bytes[..keep]);
+        } else {
+            output.bytes.extend_from_slice(bytes);
+        }
+    }
+    Ok(output)
+}
+
+#[cfg(not(windows))]
+fn read_chunk(reader: &mut impl PipeRead, chunk: &mut [u8]) -> io::Result<usize> {
+    reader.read(chunk)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::fd::{AsFd, BorrowedFd};
+
+    // The public process API does not expose a way to inject a pipe syscall failure.
+    struct FailingPipe {
+        pipe: io::PipeReader,
+        reads: usize,
+        panics: bool,
+    }
+
+    impl AsFd for FailingPipe {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.pipe.as_fd()
+        }
+    }
+
+    impl Read for FailingPipe {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            assert!(!self.panics, "reader test panic");
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    #[test]
+    fn reader_retries_interruption_and_reports_errors_or_panics() {
+        for panics in [false, true] {
+            let (pipe, _writer) = io::pipe().unwrap();
+            let fixture = FailingPipe {
+                pipe,
+                reads: 0,
+                panics,
+            };
+            let config = ReadConfig {
+                limit: None,
+                policy: OutputLimitPolicy::Truncate,
+                discard: false,
+            };
+            let mut reader = Reader {
+                worker: Some(
+                    spawn_reader(fixture, config, &Arc::new(AtomicBool::new(false))).unwrap(),
+                ),
+                capture: Capture::default(),
+            };
+            let started = Instant::now();
+            while !reader.worker.as_ref().unwrap().is_finished() {
+                assert!(started.elapsed() < Duration::from_secs(2));
+                thread::sleep(RESOLUTION);
+            }
+            let error = reader
+                .collect(&Command::new("fixture"), OutputStream::Stderr)
+                .unwrap_err();
+            let Error::Capture { stream, source, .. } = error else {
+                panic!("expected capture failure")
+            };
+            assert_eq!(stream, OutputStream::Stderr);
+            assert_eq!(
+                source.kind(),
+                if panics {
+                    io::ErrorKind::Other
+                } else {
+                    io::ErrorKind::PermissionDenied
+                },
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_chunk(reader: &mut impl PipeRead, chunk: &mut [u8]) -> io::Result<usize> {
+    // Rust supplies an overlapped read handle for piped child stdout/stderr. With no competing
+    // reader, reading only the bytes that are already available cannot wait for an outside writer.
+    match win_pipes_sys::peek_named_pipe(reader, None) {
+        Ok(ready) if ready.total_bytes_available == 0 => Err(io::ErrorKind::WouldBlock.into()),
+        Ok(ready) => {
+            let len = chunk.len().min(ready.total_bytes_available as usize);
+            reader.read(&mut chunk[..len])
+        }
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+        Err(error) => Err(error),
+    }
+}

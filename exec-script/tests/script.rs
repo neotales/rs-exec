@@ -1,16 +1,12 @@
 //! Integration tests for portable `.vrun` scripts.
 
-#![cfg(unix)]
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use neotales_exec::{CommandView, add_logger, which};
-use neotales_exec_script::{
-    DEFAULT_EXTENSION, Error, Runner, Script, Value, parse_args, split_args,
-};
+use neotales_exec_script::{DEFAULT_EXTENSION, Error, Runner, Script};
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -123,7 +119,8 @@ fn pipes_and_short_circuit_chains_work() {
 #[test]
 fn missing_command_reports_127_and_or_branch_runs() {
     let recovered = Runner::new()
-        .templates(false)
+        .env_clear()
+        .env("PATH", "")
         .output("missing-cmd-xyz || echo or-ok")
         .expect("|| chain runs after a missing program");
 
@@ -136,30 +133,30 @@ fn missing_command_reports_127_and_or_branch_runs() {
     );
 
     let missing = Runner::new()
-        .templates(false)
+        .env_clear()
+        .env("PATH", "")
         .output("missing-cmd-xyz")
         .expect("a missing program is not a script error");
 
     assert_eq!(missing.code, 127);
     assert!(
-        missing.error_text().contains("missing-cmd-xyz"),
+        missing.error_text().contains("command not found"),
         "stderr was {:?}",
         missing.error_text()
     );
 
-    if which("sh").is_some() {
-        let pipeline = Runner::new()
-            .templates(false)
-            .output("missing-cmd-xyz | sh -c cat")
-            .expect("a missing pipeline stage is not a script error");
+    let pipeline = Runner::new()
+        .env_clear()
+        .env("PATH", "")
+        .output("missing-cmd-xyz | cat")
+        .expect("a missing pipeline stage is not a script error");
 
-        assert_eq!(pipeline.code, 127);
-        assert!(
-            pipeline.error_text().contains("missing-cmd-xyz"),
-            "stderr was {:?}",
-            pipeline.error_text()
-        );
-    }
+    assert_eq!(pipeline.code, 0, "the final cat stage determines status");
+    assert!(
+        pipeline.error_text().contains("command not found"),
+        "stderr was {:?}",
+        pipeline.error_text()
+    );
 }
 
 #[test]
@@ -240,45 +237,6 @@ fn grouping_with_parens_isolates_env_and_supports_redirects_and_pipes() {
 }
 
 #[test]
-fn gotmpl_renders_os_env_args_and_sprig_helpers() {
-    let output = Runner::new()
-        .env("GREETING", "world")
-        .arg("cli-arg")
-        .data("custom", Value::String("extra".to_owned()))
-        .output(
-            r#"
-            {{- if eq .os.platform "windows" -}}
-            echo "win:{{ .os.arch }}:{{ .env.GREETING | upper }}"
-            {{- else -}}
-            echo "platform={{ .os.platform }} arch={{ .os.arch }} msg={{ .env.GREETING | upper }} opt={{ .env.UNSET_VAR | default "none" }} custom={{ .custom }}"
-            {{- end }}
-            echo "arg1=$1"
-            "#,
-        )
-        .expect("run");
-
-    assert!(output.is_ok());
-    let expected_first = if cfg!(windows) {
-        format!("win:{}:WORLD", std::env::consts::ARCH)
-    } else {
-        format!(
-            "platform={} arch={} msg=WORLD opt=none custom=extra",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        )
-    };
-    assert_eq!(output.lines(), [expected_first, "arg1=cli-arg".to_owned()]);
-
-    let logic = Runner::new()
-        .env("A", "yes")
-        .render(
-            r#"{{ if and (ne .os.platform "plan9") (or (eq .env.A "yes") (not .env.B)) }}ok{{ end }}"#,
-        )
-        .expect("render");
-    assert_eq!(logic, "ok");
-}
-
-#[test]
 fn script_extension_defaults_to_vrun_and_can_be_overridden() {
     assert_eq!(DEFAULT_EXTENSION, ".vrun");
 
@@ -312,12 +270,13 @@ fn script_extension_defaults_to_vrun_and_can_be_overridden() {
 
 #[test]
 fn global_exec_logger_observes_vrun_commands_until_detached() {
+    let Some(echo) = which("echo") else { return };
     let _guard = LOG_LOCK.lock().expect("lock");
     let count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&count);
 
     let handle = add_logger(move |view: &CommandView| {
-        if view.program == "echo" && view.args == ["vrun-logger-probe"] {
+        if view.program == echo && view.args == ["vrun-logger-probe"] {
             counter.fetch_add(1, Ordering::SeqCst);
         }
     });
@@ -363,32 +322,6 @@ fn backslash_multiline_commands_and_windows_paths_work() {
             .expect("multiline pipe");
         assert_eq!(piped.text().trim(), "piped-line");
     }
-}
-
-#[test]
-fn neotales_args_line_populates_flags_and_positional_in_model() {
-    let split = split_args("--release --target 'x86_64 linux' input.vrun");
-    let parsed = parse_args(&split);
-    assert_eq!(parsed.get_bool("release"), Some(true));
-    assert_eq!(parsed.get_str("target"), Some("x86_64 linux"));
-    assert_eq!(parsed.positional(), ["input.vrun"]);
-
-    let output = Runner::new()
-        .args_line("--release --target 'x86_64 linux' input.vrun")
-        .output(
-            r#"
-            {{- if .flags.release -}}
-            echo "target={{ .flags.target }} pos={{ index .positional 0 }} raw={{ index .args 0 }}"
-            {{- end -}}
-            "#,
-        )
-        .expect("run");
-
-    assert!(output.is_ok());
-    assert_eq!(
-        output.text().trim(),
-        "target=x86_64 linux pos=input.vrun raw=--release"
-    );
 }
 
 #[test]
@@ -443,6 +376,9 @@ fn exit_code_env_var_is_updated_between_completed_lines() {
 
 #[test]
 fn if_elseif_else_supports_comparisons_tests_and_commands() {
+    if which("sh").is_none() {
+        return;
+    }
     let dir = unique_temp_dir("vrun-if");
     fs::create_dir_all(dir.join("sub")).expect("create dir");
     fs::write(dir.join("present.txt"), "ok\n").expect("write file");
@@ -974,6 +910,7 @@ fn pushd_and_popd_manage_directory_stack_and_subshells() {
 }
 
 #[test]
+#[cfg(unix)]
 fn fallback_builtins_work_when_path_is_empty() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -992,6 +929,7 @@ fn fallback_builtins_work_when_path_is_empty() {
 
     let out = Runner::new()
         .current_dir(&dir)
+        .env_clear()
         .env("PATH", "")
         .output(
             r#"
@@ -1037,11 +975,18 @@ fn fallback_builtins_work_when_path_is_empty() {
             "cat-miss:1",
         ]
     );
-    assert!(out.error_text().contains("missing-file.txt"));
+    assert!(
+        !out.error_text().contains("missing-file.txt"),
+        "diagnostic must not echo the dynamic operand: {:?}",
+        out.error_text()
+    );
 
+    #[cfg(unix)]
     let path_val = format!("{}:{}", bin1.display(), bin2.display());
+    #[cfg(unix)]
     let which_out = Runner::new()
         .current_dir(&dir)
+        .env_clear()
         .env("PATH", &path_val)
         .output(
             r#"
@@ -1052,18 +997,22 @@ fn fallback_builtins_work_when_path_is_empty() {
         )
         .expect("run which");
 
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(&dir).expect("cleanup");
+        assert!(which_out.is_ok());
+        assert_eq!(
+            which_out.lines(),
+            [
+                custom_tool_1.to_string_lossy().as_ref(),
+                custom_tool_1.to_string_lossy().as_ref(),
+                custom_tool_2.to_string_lossy().as_ref(),
+                "silent-ok",
+            ]
+        );
+    }
+    #[cfg(not(unix))]
     fs::remove_dir_all(&dir).expect("cleanup");
-
-    assert!(which_out.is_ok());
-    assert_eq!(
-        which_out.lines(),
-        [
-            custom_tool_1.to_string_lossy().as_ref(),
-            custom_tool_1.to_string_lossy().as_ref(),
-            custom_tool_2.to_string_lossy().as_ref(),
-            "silent-ok",
-        ]
-    );
 }
 
 #[test]
@@ -1073,12 +1022,14 @@ fn which_miss_names_the_program_unless_silent() {
 
     let miss = Runner::new()
         .current_dir(&dir)
+        .env_clear()
         .env("PATH", "")
         .output("which missing-which-name")
         .expect("run which miss");
 
     let silent = Runner::new()
         .current_dir(&dir)
+        .env_clear()
         .env("PATH", "")
         .output("which -s missing-which-name")
         .expect("run which silent miss");
@@ -1088,8 +1039,7 @@ fn which_miss_names_the_program_unless_silent() {
     assert_eq!(miss.code, 1);
     assert_eq!(miss.stdout, [] as [u8; 0]);
     assert!(
-        miss.error_text()
-            .contains("which: no missing-which-name in ("),
+        miss.error_text().contains("which: command not found"),
         "stderr: {}",
         miss.error_text()
     );
@@ -1105,6 +1055,7 @@ fn true_false_and_mkdir_builtins_work_when_path_is_empty() {
 
     let out = Runner::new()
         .current_dir(&dir)
+        .env_clear()
         .env("PATH", "")
         .output(
             r#"
@@ -1156,6 +1107,7 @@ fn true_false_and_mkdir_builtins_work_when_path_is_empty() {
 #[test]
 fn try_catch_handles_bad_exit_codes_with_empty_path() {
     let out = Runner::new()
+        .env_clear()
         .env("PATH", "")
         .output(
             r#"
@@ -1196,6 +1148,7 @@ fn try_catch_handles_bad_exit_codes_with_empty_path() {
 #[test]
 fn try_catch_numbered_arms_select_by_exit_code() {
     let out = Runner::new()
+        .env_clear()
         .env("PATH", "")
         .output(
             r#"
@@ -1226,6 +1179,7 @@ fn try_catch_numbered_arms_select_by_exit_code() {
     assert_eq!(out.lines(), ["missing", "other"]);
 
     let out = Runner::new()
+        .env_clear()
         .env("PATH", "")
         .output(
             r#"
@@ -1255,6 +1209,7 @@ fn try_catch_numbered_arms_select_by_exit_code() {
 #[test]
 fn semicolons_separate_statements_on_one_line() {
     let out = Runner::new()
+        .env_clear()
         .env("PATH", "")
         .output("echo a; echo b; echo http://example.com; echo a,b;")
         .expect("run semicolons");
@@ -1266,6 +1221,7 @@ fn semicolons_separate_statements_on_one_line() {
 #[test]
 fn switch_case_break_fallthrough_and_default_work_with_empty_path() {
     let out = Runner::new()
+        .env_clear()
         .env("PATH", "")
         .output(
             r#"
@@ -1343,6 +1299,7 @@ fn switch_case_break_fallthrough_and_default_work_with_empty_path() {
 #[test]
 fn switch_break_and_return_control_flow_with_empty_path() {
     let out = Runner::new()
+        .env_clear()
         .env("PATH", "")
         .output(
             r#"
@@ -1384,6 +1341,7 @@ fn switch_break_and_return_control_flow_with_empty_path() {
     );
 
     let nested_break = Runner::new()
+        .env_clear()
         .env("PATH", "")
         .output(
             r#"
@@ -1452,6 +1410,7 @@ fn switch_syntax_errors_are_rejected() {
 }
 
 #[test]
+#[cfg(unix)]
 fn external_executables_take_precedence_over_fallback_builtins() {
     use std::os::unix::fs::PermissionsExt;
 

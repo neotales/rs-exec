@@ -1,768 +1,515 @@
-//! Behaviour tests that run a real process on the machine.
+//! Portable behaviour tests that run real processes.
 
-#![cfg(unix)]
+mod support;
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read as _;
-use std::path::Path;
+use std::io::{Read as _, Write as _};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
 use std::time::{Duration, Instant};
 
-use neotales_exec::{
-    Command, CommandView, Error, Output, OutputLimitPolicy, OutputStream, WhichOptions, add_logger,
-    which, which_all, which_first,
-};
+use neotales_exec::{Command, CommandView, Error, OutputStream, add_logger};
+use support::{shell, write};
 
-fn text(output: &Output) -> String {
-    output.text().trim().to_owned()
-}
-
-fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "{prefix}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos())
-    ))
+fn current_test(mode: &str) -> Command {
+    Command::new(std::env::current_exe().expect("current test executable"))
+        .args(["--ignored", "--exact", "subprocess", "--nocapture"])
+        .env("NEOTALES_EXEC_TEST_MODE", mode)
 }
 
 #[test]
-fn echo_output_is_captured() {
-    let output = Command::new("echo").arg("hello").output().expect("echo");
+#[ignore = "child fixture; invoked by portable integration tests"]
+fn subprocess() {
+    match std::env::var("NEOTALES_EXEC_TEST_MODE").as_deref() {
+        Ok("copy") => {
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::stdout().lock()).unwrap();
+        }
+        Ok("large") => {
+            let chunk = [b'x'; 8192];
+            for _ in 0..32 {
+                std::io::stdout().write_all(&chunk).unwrap();
+                std::io::stderr().write_all(&chunk).unwrap();
+            }
+        }
+        Ok("tree" | "overflow-tree") => {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "subprocess", "--nocapture"])
+                .env("NEOTALES_EXEC_TEST_MODE", "sleep")
+                .spawn()
+                .unwrap();
+            if std::env::var("NEOTALES_EXEC_TEST_MODE").as_deref() == Ok("overflow-tree") {
+                std::io::stdout().write_all(&[b'x'; 4096]).unwrap();
+            }
+            // The child keeps the inherited pipe open after this process exits.
+            drop(child);
+        }
+        Ok("sleep") => std::thread::sleep(Duration::from_secs(4)),
+        _ => (),
+    }
+}
 
-    assert_eq!(output.code, 0);
+#[test]
+fn capture_and_stage_views_share_buffers() {
+    let mut output = shell(
+        "printf hello; printf err >&2",
+        "<nul set /p \"=hello\"& <nul set /p \"=err\" 1>&2& exit /b 0",
+    )
+    .output()
+    .unwrap();
+    assert_eq!(output.stdout, b"hello");
+    assert_eq!(output.stderr, b"err");
     assert!(output.is_ok());
-    assert_eq!(text(&output), "hello");
-    assert_eq!(output.stages.len(), 1);
-    assert_eq!(output.program, "echo");
+    assert_eq!(output.stage_count(), 1);
+    assert_eq!(output.stages().rev().len(), 1);
+    assert!(std::ptr::eq(
+        output.last_stage().stdout,
+        output.stdout.as_slice()
+    ));
+    assert!(std::ptr::eq(
+        output.stage(0).unwrap().stderr,
+        output.stderr.as_slice()
+    ));
+    assert!(output.stage(1).is_none());
+    output.stdout.fill(0);
+    output.stderr.fill(0);
+    assert_eq!(output.last_stage().stdout, &[0; 5]);
+    assert_eq!(output.last_stage().stderr, &[0; 3]);
 }
 
 #[test]
-fn parse_keeps_a_quoted_argument() {
-    let command = Command::parse("echo 'hello world'").expect("parse");
-
+fn parse_is_strict_and_literal() {
+    let command = Command::parse("echo 'hello world' '$HOME' '$(x)'").unwrap();
     assert_eq!(command.get_program(), "echo");
-    let args: Vec<&OsStr> = command.get_args().collect();
-    assert_eq!(args, [OsStr::new("hello world")]);
-
-    let output = command.output().expect("echo");
-    assert_eq!(text(&output), "hello world");
-}
-
-#[test]
-fn parse_of_empty_text_is_an_error() {
-    assert!(Command::parse("").is_err());
-    assert!(Command::new("").output().is_err());
-}
-
-#[test]
-fn inspection_and_env_methods_mirror_std_process_command() {
-    let command = Command::new("sh")
-        .arg("-c")
-        .args(["echo hi"])
-        .env("ALPHA", "1")
-        .envs([("BETA", "2"), ("ALPHA", "override")])
-        .env_remove("GAMMA")
-        .current_dir("/tmp");
-
-    assert_eq!(command.get_program(), OsStr::new("sh"));
     assert_eq!(
         command.get_args().collect::<Vec<_>>(),
-        [OsStr::new("-c"), OsStr::new("echo hi")]
+        ["hello world", "$HOME", "$(x)"]
     );
-    assert_eq!(command.get_env("ALPHA"), Some(OsStr::new("override")));
-    assert_eq!(command.get_env("BETA"), Some(OsStr::new("2")));
-    assert_eq!(command.get_env("GAMMA"), None);
-    assert_eq!(command.get_env("MISSING"), None);
-    assert_eq!(command.get_current_dir(), Some(Path::new("/tmp")));
+    for input in ["", "'' echo", "\"\""] {
+        assert!(matches!(Command::parse(input), Err(Error::EmptyCommand)));
+    }
+    let Err(Error::Parse(error)) = Command::parse("é 'unterminated") else {
+        panic!("the opening quote must be rejected");
+    };
+    assert_eq!(error.offset(), 3);
+}
 
-    let envs: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
+#[test]
+fn environment_inspection_and_child_delivery() {
+    let command = shell(
+        "printf '%s|%s' \"$PROBE_KEEP\" \"${PROBE_REMOVE:-removed}\"",
+        "<nul set /p \"=%PROBE_KEEP%|removed\"& if defined PROBE_REMOVE exit /b 8& exit /b 0",
+    )
+    .env("PROBE_KEEP", "one")
+    .envs([("PROBE_REMOVE", "gone"), ("PROBE_KEEP", "two")])
+    .env_remove("PROBE_REMOVE")
+    .current_dir(std::env::current_dir().unwrap());
+
+    assert_eq!(command.get_env("PROBE_KEEP"), Some(OsStr::new("two")));
+    assert_eq!(command.get_env("PROBE_REMOVE"), None);
     assert_eq!(
-        envs,
+        command.get_envs().collect::<Vec<_>>(),
         [
-            (OsStr::new("ALPHA"), Some(OsStr::new("override"))),
-            (OsStr::new("BETA"), Some(OsStr::new("2"))),
-            (OsStr::new("GAMMA"), None),
+            (OsStr::new("PROBE_KEEP"), Some(OsStr::new("two"))),
+            (OsStr::new("PROBE_REMOVE"), None)
         ]
     );
-
-    let cleared = command.env_clear().env("ONLY", "yes");
-    assert_eq!(cleared.get_env("BETA"), None);
-    assert_eq!(cleared.get_env("ONLY"), Some(OsStr::new("yes")));
-}
-
-#[test]
-fn env_clear_and_env_remove_affect_child_process() {
-    if which("sh").is_none() {
-        return;
-    }
-
-    let output = Command::new("/bin/sh")
-        .env_clear()
-        .env("KEEP_ME", "value")
-        .args(["-c", "printf '%s|%s' \"$KEEP_ME\" \"${HOME:-none}\""])
-        .output()
-        .expect("sh");
-
-    assert_eq!(output.text(), "value|none");
-
-    let output = Command::new("sh")
-        .env("TO_REMOVE", "gone")
-        .env_remove("TO_REMOVE")
-        .args(["-c", "printf '%s' \"${TO_REMOVE:-removed}\""])
-        .output()
-        .expect("sh");
-
-    assert_eq!(output.text(), "removed");
-}
-
-#[test]
-fn exec_respects_user_stdio_without_overriding_defaults() {
-    if which("sh").is_none() || which("cat").is_none() {
-        return;
-    }
-
-    let dir = unique_temp_dir("neotales-exec-stdio");
-    fs::create_dir_all(&dir).expect("create temp dir");
-    let in_path = dir.join("in.txt");
-    let out_path = dir.join("out.txt");
-    fs::write(&in_path, "from-stdin").expect("write input");
-
-    let in_file = fs::File::open(&in_path).expect("open input");
-    let out_file = fs::File::create(&out_path).expect("create output");
-
-    // Redirect stdout to a file and read stdin from a file via exec().
-    let result = Command::new("cat")
-        .stdin(in_file)
-        .stdout(out_file)
-        .exec()
-        .expect("cat exec");
-    assert!(result.is_ok());
-    assert_eq!(result.stdout, [] as [u8; 0]);
     assert_eq!(
-        fs::read_to_string(&out_path).expect("read out"),
-        "from-stdin"
+        command.get_current_dir(),
+        Some(std::env::current_dir().unwrap().as_path())
     );
-
-    // Explicitly passing Stdio::piped() to exec() still captures stdout into Output.
-    let piped = Command::new("echo")
-        .arg("piped-via-exec")
-        .stdout(Stdio::piped())
-        .exec()
-        .expect("echo exec");
-    assert_eq!(text(&piped), "piped-via-exec");
-
-    fs::remove_dir_all(&dir).expect("cleanup");
+    let output = command.output().unwrap();
+    assert!(output.is_ok());
+    assert_eq!(output.stdout, b"two|removed");
+    assert_eq!(
+        write("x")
+            .env("PROBE_KEEP", "one")
+            .env_clear()
+            .get_envs()
+            .len(),
+        0
+    );
 }
 
 #[test]
-fn run_enforces_inherited_stdout_and_stderr() {
-    if which("sh").is_none() {
-        return;
-    }
+fn explicit_stdio_is_not_replaced_by_capture() {
+    let output = shell(
+        "printf visible; printf concealed >&2",
+        "<nul set /p \"=visible\"& <nul set /p \"=concealed\" 1>&2& exit /b 0",
+    )
+    .stderr(Stdio::null())
+    .max_output_bytes(7)
+    .fail_on_output_limit(true)
+    .output()
+    .unwrap();
+    assert_eq!(output.stdout, b"visible");
+    assert_eq!(output.stderr, b"");
+    assert!(!output.stderr_truncated);
+    assert_eq!(
+        write("x").stdout(Stdio::null()).output().unwrap().stdout,
+        b""
+    );
+}
 
-    let dir = unique_temp_dir("neotales-exec-run-inherit");
-    fs::create_dir_all(&dir).expect("create temp dir");
-    let in_path = dir.join("in.txt");
-    let out_path = dir.join("out.txt");
-    let err_path = dir.join("err.txt");
-    fs::write(&in_path, "stdin-data").expect("write input");
-
-    let in_file = fs::File::open(&in_path).expect("open input");
-    let out_file = fs::File::create(&out_path).expect("create output");
-    let err_file = fs::File::create(&err_path).expect("create stderr");
-
-    // File redirections on stdout/stderr must be overridden to inherited by run(), while stdin is
-    // still honoured.
-    let result = Command::new("sh")
-        .args([
-            "-c",
-            "read line; printf '%s\\n' \"$line\"; printf 'err\\n' >&2",
-        ])
-        .stdin(in_file)
-        .stdout(out_file)
-        .stderr(err_file)
-        .run()
-        .expect("sh run");
-    assert!(result.is_ok());
-    assert_eq!(result.stdout, [] as [u8; 0]);
-    assert_eq!(result.stderr, [] as [u8; 0]);
-    assert_eq!(fs::read_to_string(&out_path).expect("read out"), "");
-    assert_eq!(fs::read_to_string(&err_path).expect("read err"), "");
-
-    // Stdio::piped() on stdout/stderr must also be overridden to inherited by run().
-    let piped_override = Command::new("sh")
-        .args(["-c", "printf 'out'; printf 'err' >&2"])
+#[test]
+fn run_and_quiet_discard_explicit_output_capture() {
+    let out = write("inherited")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .run()
-        .expect("sh run piped override");
-    assert!(piped_override.is_ok());
-    assert_eq!(piped_override.stdout, [] as [u8; 0]);
-    assert_eq!(piped_override.stderr, [] as [u8; 0]);
-
-    fs::remove_dir_all(&dir).expect("cleanup");
+        .unwrap();
+    assert!(out.is_ok());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    let out = current_test("large")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .quiet()
+        .unwrap();
+    assert!(out.is_ok());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }
 
 #[test]
-fn spawn_and_status_behave_like_std_process_command() {
-    let mut child = Command::new("echo")
-        .arg("spawned")
+fn raw_spawn_delivers_pipes_to_the_caller_and_ignores_managed_timeout() {
+    let mut child = write("spawned")
+        .timeout(Duration::ZERO)
         .stdout(Stdio::piped())
         .spawn()
-        .expect("spawn");
-
-    let mut buf = String::new();
+        .unwrap();
+    let mut output = String::new();
     child
         .stdout
         .take()
-        .expect("stdout")
-        .read_to_string(&mut buf)
-        .expect("read");
-    let status = child.wait().expect("wait");
-    assert!(status.success());
-    assert_eq!(buf.trim(), "spawned");
-
-    let status = Command::new("echo")
-        .arg("status-ok")
-        .stdout(Stdio::null())
-        .status()
-        .expect("status");
-    assert!(status.success());
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(output, "spawned");
 }
 
 #[test]
-fn two_stage_pipeline_keeps_the_last_output() {
-    if which("grep").is_none() {
-        return;
-    }
-
-    let output = Command::new("echo")
-        .arg("Hello World")
-        .pipe(Command::new("grep").arg("Hello"))
+fn two_stage_and_three_stage_pipelines_forward_output() {
+    let out = write("transport")
+        .pipe(current_test("copy"))
         .output()
-        .expect("pipeline");
+        .unwrap();
+    assert_eq!(out.stage_count(), 2);
+    assert_eq!(out.stage(0).unwrap().code, 0);
+    assert_eq!(out.stage(0).unwrap().stdout, b"");
+    assert!(out.text().contains("transport"));
 
-    assert_eq!(output.stages.len(), 2);
-    assert_eq!(output.code, 0);
-    assert_eq!(output.text(), "Hello World\n");
-    assert_eq!(output.stages[0].code, 0);
-    assert_eq!(output.stages[0].stdout, [] as [u8; 0]);
-}
-
-#[test]
-fn three_stage_pipeline_does_not_deadlock() {
-    if which("tr").is_none() || which("cat").is_none() {
-        return;
-    }
-
-    let output = Command::new("echo")
-        .arg("hello")
-        .pipe(Command::new("tr").args(["a-z", "A-Z"]))
-        .pipe(Command::new("cat"))
-        .output()
-        .expect("pipeline");
-
-    assert_eq!(output.stages.len(), 3);
-    assert_eq!(output.text(), "HELLO\n");
-}
-
-#[test]
-fn a_signalled_earlier_stage_does_not_fail_the_last_stage() {
-    if which("sh").is_none() {
-        return;
-    }
-
-    // The first stage kills itself with SIGPIPE, which is what a writer sees when the reader has
-    // gone; the reader still exits 0 and its result must be the pipeline's result.
-    let output = Command::new("sh")
-        .args(["-c", "kill -s PIPE $$"])
-        .pipe(Command::new("sh").args(["-c", "printf done"]))
-        .output()
-        .expect("pipeline");
-
-    assert_eq!(output.code, 0);
-    assert!(output.is_ok());
-    assert_eq!(output.text(), "done");
-    assert_eq!(output.stages[0].code, 141);
-    assert_eq!(output.stages[1].code, 0);
-}
-
-#[test]
-fn a_sigpipe_killed_writer_does_not_fail_the_reader() {
-    if which("yes").is_none() || which("head").is_none() {
-        return;
-    }
-
-    let output = Command::new("yes")
-        .pipe(Command::new("head").args(["-n", "1"]))
-        .output()
-        .expect("pipeline");
-
-    assert_eq!(output.code, 0);
-    assert!(output.is_ok());
-    assert_eq!(output.text(), "y\n");
-    assert_ne!(output.stages[0].code, 0);
-    assert_eq!(output.stages[1].code, 0);
-}
-
-#[test]
-fn which_cache_respects_prepend_paths() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = unique_temp_dir("neotales-which-test");
-    let first = root.join("first");
-    let second = root.join("second");
-    fs::create_dir_all(&first).expect("create first directory");
-    fs::create_dir_all(&second).expect("create second directory");
-    for directory in [&first, &second] {
-        let path = directory.join("probe-tool");
-        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write probe");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-            .expect("make probe executable");
-    }
-
-    let from_first = which_first(
-        "probe-tool",
-        &WhichOptions {
-            use_cache: true,
-            prepend_paths: vec![first.clone()],
-        },
-    );
-    let from_second = which_first(
-        "probe-tool",
-        &WhichOptions {
-            use_cache: true,
-            prepend_paths: vec![second.clone()],
-        },
-    );
-
-    fs::remove_dir_all(&root).expect("remove test directories");
-
-    assert_eq!(from_first, Some(first.join("probe-tool")));
-    assert_eq!(from_second, Some(second.join("probe-tool")));
-}
-
-#[test]
-fn which_all_finds_exact_and_glob_matches_across_directories() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = unique_temp_dir("neotales-which-all-test");
-    let first = root.join("first");
-    let second = root.join("second");
-    fs::create_dir_all(&first).expect("create first");
-    fs::create_dir_all(&second).expect("create second");
-
-    for path in [
-        first.join("wtool-alpha"),
-        first.join("wtool-beta"),
-        second.join("wtool-alpha"),
-        second.join("wtool-gamma"),
-    ] {
-        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write script");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-    // Non-executable file must be ignored.
-    fs::write(first.join("wtool-nonexec"), "#!/bin/sh\n").expect("write nonexec");
-
-    let opts = WhichOptions {
-        use_cache: false,
-        prepend_paths: vec![first.clone(), second.clone()],
-    };
-
-    let exact = which_all("wtool-alpha", Some(&opts));
-    assert_eq!(
-        exact,
-        vec![first.join("wtool-alpha"), second.join("wtool-alpha")]
-    );
-
-    let globbed = which_all("wtool-*", Some(&opts));
-    assert_eq!(
-        globbed,
-        vec![
-            first.join("wtool-alpha"),
-            first.join("wtool-beta"),
-            second.join("wtool-alpha"),
-            second.join("wtool-gamma"),
-        ]
-    );
-
-    let single_char = which_all("wtool-alph?", Some(&opts));
-    assert_eq!(
-        single_char,
-        vec![first.join("wtool-alpha"), second.join("wtool-alpha")]
-    );
-
-    let direct_glob = which_all(&format!("{}/wtool-[ab]*", first.display()), None);
-    assert_eq!(
-        direct_glob,
-        vec![first.join("wtool-alpha"), first.join("wtool-beta")]
-    );
-
-    fs::remove_dir_all(&root).expect("cleanup");
-}
-
-#[test]
-fn logging_hooks_fire_and_detach() {
-    let _guard = LOG_LOCK.lock().expect("log lock");
-    let global_one = Arc::new(AtomicUsize::new(0));
-    let global_two = Arc::new(AtomicUsize::new(0));
-    let command_hook = Arc::new(AtomicUsize::new(0));
-
-    let g1 = Arc::clone(&global_one);
-    let h1 = add_logger(move |view: &CommandView| {
-        if view.program == "echo" && view.args == ["logging-hook-probe"] {
-            g1.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    let g2 = Arc::clone(&global_two);
-    let h2 = add_logger(move |view: &CommandView| {
-        if view.program == "echo" && view.args == ["logging-hook-probe"] {
-            g2.fetch_add(1, Ordering::SeqCst);
-        }
-    });
-
-    assert!(h1.is_attached());
-    assert!(h2.is_attached());
-
-    let cmd_counter = Arc::clone(&command_hook);
-    let mut cmd = Command::new("echo").arg("logging-hook-probe");
-    let cmd_handle = cmd.add_logger(move |_: &CommandView| {
-        cmd_counter.fetch_add(1, Ordering::SeqCst);
-    });
-    assert!(cmd_handle.is_attached());
-
-    let output = cmd.output().expect("echo");
-    assert_eq!(text(&output), "logging-hook-probe");
-    assert_eq!(command_hook.load(Ordering::SeqCst), 1);
-    assert_eq!(global_one.load(Ordering::SeqCst), 1);
-    assert_eq!(global_two.load(Ordering::SeqCst), 1);
-
-    // Detaching h1 stops it while leaving h2 active.
-    h1.detach();
-    assert!(!h1.is_attached());
-    assert!(h2.is_attached());
-
-    // Detaching an instance logger stops it before execution.
-    let mut cmd2 = Command::new("echo").arg("logging-hook-probe");
-    let cmd_counter2 = Arc::clone(&command_hook);
-    let cmd_handle2 = cmd2.add_logger(move |_: &CommandView| {
-        cmd_counter2.fetch_add(1, Ordering::SeqCst);
-    });
-    cmd_handle2.detach();
-    assert!(!cmd_handle2.is_attached());
-    cmd2.output().expect("echo");
-
-    assert_eq!(command_hook.load(Ordering::SeqCst), 1);
-    assert_eq!(global_one.load(Ordering::SeqCst), 1);
-    assert_eq!(global_two.load(Ordering::SeqCst), 2);
-
-    // disable_logger suppresses all hooks.
-    Command::new("echo")
-        .arg("logging-hook-probe")
-        .disable_logger()
-        .output()
-        .expect("echo");
-    assert_eq!(global_two.load(Ordering::SeqCst), 2);
-
-    h2.detach();
-    h2.detach(); // idempotent
-    assert!(!h2.is_attached());
-}
-
-#[test]
-fn which_finds_an_absolute_executable() {
-    assert!(which("echo").is_some());
-    assert!(which("/bin/echo").is_some());
-    assert!(which("there-is-no-such-tool-here").is_none());
-}
-
-#[test]
-fn error_lines_reads_stderr() {
-    if which("sh").is_none() {
-        return;
-    }
-
-    let output = Command::new("sh")
-        .args(["-c", "echo err >&2"])
-        .output()
-        .expect("sh");
-
-    assert!(output.is_ok());
-    assert_eq!(output.error_lines(), ["err"]);
-    assert_eq!(output.lines(), [] as [String; 0]);
-}
-
-#[test]
-fn a_non_zero_exit_is_data_until_to_error_is_called() {
-    if which("sh").is_none() {
-        return;
-    }
-
-    let output = Command::new("sh")
-        .args(["-c", "exit 3"])
-        .output()
-        .expect("sh");
-
-    assert_eq!(output.code, 3);
-    assert!(!output.is_ok());
-    let error = output.to_error().expect_err("non-zero exit");
-    assert!(error.to_string().contains("code 3"));
-}
-
-#[test]
-fn status_drains_piped_stdout_without_deadlocking() {
-    if which("sh").is_none() {
-        return;
-    }
-
-    // Generate > 128 KiB to exceed typical OS pipe buffer capacity.
-    let status = Command::new("sh")
-        .args([
-            "-c",
-            "i=0; while [ \"$i\" -lt 4096 ]; do printf '0123456789abcdef0123456789abcdef\\n'; i=$((i + 1)); done",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .status()
-        .expect("status");
-    assert!(status.success());
-}
-
-#[test]
-fn pipeline_exec_honors_explicit_stage_redirects() {
-    if which("sh").is_none() || which("cat").is_none() {
-        return;
-    }
-
-    let dir = unique_temp_dir("neotales-exec-pipe-redirect");
-    fs::create_dir_all(&dir).expect("create temp dir");
-    let out_path = dir.join("stage0.txt");
-    let out_file = fs::File::create(&out_path).expect("create out");
-
-    let result = Command::new("sh")
-        .args(["-c", "printf 'secret\\n'"])
-        .stdout(Stdio::from(out_file))
-        .pipe(Command::new("cat").stdout(Stdio::piped()))
-        .exec()
-        .expect("pipeline exec");
-
-    let on_disk = fs::read_to_string(&out_path).expect("read out");
-    fs::remove_dir_all(&dir).expect("cleanup");
-
-    assert!(result.is_ok());
-    assert_eq!(on_disk, "secret\n");
-    assert_eq!(result.stdout, [] as [u8; 0]);
-}
-
-#[test]
-fn max_output_bytes_caps_capture_without_deadlocking() {
-    if which("sh").is_none() {
-        return;
-    }
-
-    let output = Command::new("sh")
-        .args([
-            "-c",
-            "i=0; while [ \"$i\" -lt 4096 ]; do printf '0123456789abcdef0123456789abcdef'; i=$((i + 1)); done",
-        ])
+    let out = current_test("large")
+        .stderr(Stdio::null())
+        .pipe(current_test("copy"))
+        .pipe(current_test("copy"))
         .max_output_bytes(64)
         .output()
-        .expect("capped output");
+        .unwrap();
+    assert_eq!(out.stage_count(), 3);
+    assert_eq!(out.stdout.len(), 64);
+    assert!(out.stdout_truncated);
+}
 
+#[test]
+fn exec_pipeline_explicit_stdin_and_stdout_take_precedence() {
+    let inherited = write("transport")
+        .pipe(current_test("copy").stdout(Stdio::piped()))
+        .exec()
+        .unwrap();
+    assert!(inherited.text().contains("transport"));
+    let discard = write("transport")
+        .stdout(Stdio::null())
+        .pipe(current_test("copy").stdout(Stdio::piped()))
+        .exec()
+        .unwrap();
+    assert!(!discard.text().contains("transport"));
+    let disconnected = write("transport")
+        .pipe(
+            current_test("copy")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped()),
+        )
+        .output()
+        .unwrap();
+    assert!(!disconnected.text().contains("transport"));
+}
+
+#[test]
+fn output_and_status_preserve_the_native_exit_code() {
+    let exit = || shell("exit 7", "exit /b 7");
+    let output = exit().output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.code, 7);
+    assert_eq!(output.last_stage().status.code(), Some(7));
+    assert!(!output.is_ok());
+    assert!(matches!(
+        output.to_error(),
+        Err(Error::Failed { code: 7, .. })
+    ));
+    assert_eq!(exit().status().unwrap().code(), Some(7));
+}
+
+#[cfg(unix)]
+#[test]
+fn signals_preserve_native_status_and_only_the_last_stage_controls_success() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let signalled = || Command::new("/bin/sh").args(["-c", "kill -s PIPE $$"]);
+    let out = signalled().pipe(write("done")).output().unwrap();
+    assert!(out.is_ok());
+    assert_eq!(out.stage(0).unwrap().status.signal(), Some(13));
+    assert_eq!(out.stage(0).unwrap().code, 141);
+    assert!(
+        matches!(signalled().output(), Err(Error::Terminated { status, .. }) if status.signal() == Some(13))
+    );
+    assert_eq!(signalled().status().unwrap().signal(), Some(13));
+}
+
+#[test]
+fn status_drains_piped_stdout_and_stderr_without_retaining() {
+    assert!(
+        current_test("large")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .max_output_bytes(0)
+            .fail_on_output_limit(true)
+            .timeout(Duration::from_secs(10))
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn unowned_piped_stdin_delivers_eof() {
+    let output = current_test("copy")
+        .stdin(Stdio::piped())
+        .timeout(Duration::from_secs(2))
+        .output()
+        .unwrap();
+    assert!(output.is_ok());
+}
+
+#[test]
+fn capture_limit_counts_exact_bytes_and_drains_the_remainder() {
+    let output = current_test("large").max_output_bytes(64).output().unwrap();
     assert!(output.is_ok());
     assert_eq!(output.stdout.len(), 64);
-    assert!(output.stdout.iter().all(u8::is_ascii));
-}
+    assert_eq!(output.stderr.len(), 64);
+    assert!(output.stdout_truncated && output.stderr_truncated);
 
-#[test]
-fn output_exposes_both_code_and_status() {
-    if which("sh").is_none() {
-        return;
-    }
-
-    let ok = Command::new("sh")
-        .args(["-c", "exit 0"])
-        .output()
-        .expect("sh ok");
-    assert_eq!(ok.code, 0);
-    assert_eq!(ok.status.code(), Some(0));
-    assert!(ok.status.success());
-    assert_eq!(ok.stages[0].status.code(), Some(0));
-    assert!(!ok.stdout_truncated);
-    assert!(!ok.stderr_truncated);
-
-    let failed = Command::new("sh")
-        .args(["-c", "exit 7"])
-        .output()
-        .expect("sh fail");
-    assert_eq!(failed.code, 7);
-    assert_eq!(failed.status.code(), Some(7));
-    assert!(!failed.status.success());
-    assert_eq!(failed.stages[0].status.code(), Some(7));
-    assert!(!failed.is_ok());
-}
-
-#[test]
-fn max_output_bytes_truncate_sets_truncated_flag_and_exact_boundary_does_not() {
-    if which("sh").is_none() {
-        return;
-    }
-
-    let exact = Command::new("sh")
-        .args(["-c", "printf '0123456789abcdef'"])
-        .max_output_bytes(16)
-        .output()
-        .expect("exact boundary");
-    assert!(exact.is_ok());
-    assert_eq!(exact.stdout.len(), 16);
+    let exact = write("abc").max_output_bytes(3).output().unwrap();
+    assert_eq!(exact.stdout, b"abc");
     assert!(!exact.stdout_truncated);
-    assert!(!exact.stderr_truncated);
-    assert!(!exact.stages[0].stdout_truncated);
-
-    let over = Command::new("sh")
-        .args(["-c", "printf '0123456789abcdefX'"])
-        .max_output_bytes(16)
-        .output()
-        .expect("over boundary");
-    assert!(over.is_ok());
-    assert_eq!(over.stdout, b"0123456789abcdef");
-    assert!(over.stdout_truncated);
-    assert!(!over.stderr_truncated);
-    assert!(over.stages[0].stdout_truncated);
+    let over = write("abcd").max_output_bytes(3).output().unwrap();
+    assert_eq!(over.stdout, b"abc");
+    assert!(over.last_stage().stdout_truncated);
 }
 
 #[test]
-fn fail_on_output_limit_aborts_with_output_too_large_for_stdout_and_stderr() {
-    if which("sh").is_none() {
-        return;
-    }
-
-    let err_out = Command::new("sh")
-        .args(["-c", "printf '0123456789abcdefX'"])
-        .max_output_bytes(16)
+fn abort_identifies_the_stream_and_stops_descendants() {
+    let start = Instant::now();
+    let result = current_test("overflow-tree")
+        .max_output_bytes(1024)
         .fail_on_output_limit(true)
-        .output()
-        .expect_err("stdout overflow");
+        .output();
     assert!(matches!(
-        err_out,
-        Error::OutputTooLarge {
+        result,
+        Err(Error::OutputTooLarge {
             stream: OutputStream::Stdout,
-            limit: 16,
+            limit: 1024,
             ..
-        }
+        })
     ));
+    assert!(start.elapsed() < Duration::from_secs(3));
 
-    let err_err = Command::new("sh")
-        .args(["-c", "printf '0123456789abcdefX' >&2"])
-        .max_output_bytes(16)
-        .output_limit_policy(OutputLimitPolicy::Abort)
-        .output()
-        .expect_err("stderr overflow");
+    let result = shell("printf abc >&2", "<nul set /p \"=abc\" 1>&2& exit /b 0")
+        .max_output_bytes(2)
+        .fail_on_output_limit(true)
+        .output();
     assert!(matches!(
-        err_err,
-        Error::OutputTooLarge {
+        result,
+        Err(Error::OutputTooLarge {
             stream: OutputStream::Stderr,
-            limit: 16,
+            limit: 2,
             ..
-        }
+        })
     ));
 }
 
 #[test]
-fn fail_on_output_limit_kills_descendant_holding_pipes() {
-    if which("sh").is_none() || which("sleep").is_none() {
-        return;
-    }
-
+fn timeout_applies_to_process_tree_drain_status_and_quiet() {
     let start = Instant::now();
-    let err = Command::new("sh")
-        .args(["-c", "sleep 30 & printf '0123456789abcdefX'"])
-        .max_output_bytes(16)
-        .fail_on_output_limit(true)
+    let err = current_test("tree")
+        .timeout(Duration::from_millis(250))
         .output()
-        .expect_err("descendant pipe overflow");
-    let elapsed = start.elapsed();
+        .unwrap_err();
+    assert!(matches!(err, Error::TimedOut { .. }));
+    for result in [
+        current_test("sleep")
+            .timeout(Duration::from_millis(250))
+            .quiet()
+            .map(|_| ()),
+        current_test("sleep")
+            .timeout(Duration::from_millis(250))
+            .status()
+            .map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(Error::TimedOut { .. })));
+    }
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
 
-    assert!(matches!(
-        err,
-        Error::OutputTooLarge {
-            stream: OutputStream::Stdout,
-            limit: 16,
-            ..
+#[test]
+fn deadlines_include_hooks_and_accept_duration_max() {
+    let mut command = write("never");
+    let _hook = command.add_logger(|_| std::thread::sleep(Duration::from_millis(100)));
+    let err = write("first")
+        .pipe(command)
+        .timeout(Duration::from_millis(50))
+        .output()
+        .unwrap_err();
+    assert!(matches!(err, Error::TimedOut { .. }));
+    assert_eq!(
+        write("ok").timeout(Duration::MAX).output().unwrap().stdout,
+        b"ok"
+    );
+}
+
+#[test]
+fn partial_spawn_and_hook_unwind_leave_no_reader_hanging() {
+    let start = Instant::now();
+    let result = current_test("tree")
+        .isolate_process_tree(true)
+        .pipe(Command::new("neotales-no-such-executable-3025"))
+        .output();
+    assert!(matches!(result, Err(Error::Spawn { .. })));
+    assert!(start.elapsed() < Duration::from_secs(3));
+
+    let result = std::panic::catch_unwind(|| {
+        let mut next = write("never");
+        let _hook = next.add_logger(|_| panic!("test hook panics"));
+        let _ = current_test("tree")
+            .isolate_process_tree(true)
+            .pipe(next)
+            .output();
+    });
+    assert!(result.is_err());
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn malformed_later_stages_never_fire_earlier_hooks() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    for (invalid, expected) in [
+        (Command::new("bad\0program"), "program"),
+        (write("x").arg("arg\0"), "argument"),
+        (write("x").env("", "value"), "environment key"),
+        (write("x").env("a=b", "value"), "environment key"),
+        (write("x").env("a", "value\0"), "environment value"),
+        (write("x").current_dir("path\0"), "working directory"),
+    ] {
+        let seen = Arc::clone(&calls);
+        let mut first = write("never");
+        let _hook = first.add_logger(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(
+            matches!(first.pipe(invalid).output(), Err(Error::InvalidInput { field }) if field == expected)
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn default_debug_and_display_redact_args_environment_paths_and_bytes() {
+    let canary = "CONFIDENTIAL471";
+    let mut command = shell(
+        "printf CONFIDENTIAL471 >&2; exit 3",
+        "<nul set /p \"=CONFIDENTIAL471\" 1>&2& exit /b 3",
+    )
+    .env("PROBE", canary);
+    let _hook = command.add_logger(move |view| {
+        assert!(
+            view.args
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains(canary))
+        );
+        assert!(!format!("{view:?}").contains(canary));
+    });
+    for text in [
+        format!("{command:?}"),
+        format!("{:?}", command.get_args()),
+        format!("{:?}", command.get_envs()),
+    ] {
+        assert!(!text.contains(canary));
+    }
+    let out = command.output().unwrap();
+    let error = out.to_error().unwrap_err();
+    assert_eq!(out.error_lines(), [canary]);
+    for text in [
+        format!("{out:?}"),
+        format!("{:?}", out.last_stage()),
+        format!("{error:?}"),
+        error.to_string(),
+    ] {
+        assert!(!text.contains(canary));
+    }
+    let error = Command::new(canary).spawn().unwrap_err();
+    assert!(!format!("{error:?} {error}").contains(canary));
+}
+
+#[test]
+fn logger_detach_drops_callbacks_outside_the_registry_lock() {
+    struct ReentrantDrop;
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            add_logger(|_| ()).detach();
         }
-    ));
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "overflow waited for descendant holding pipes: {elapsed:?}"
-    );
-}
-
-#[test]
-fn timeout_kills_process_tree_and_returns_timed_out() {
-    if which("sh").is_none() || which("sleep").is_none() {
-        return;
     }
-
-    let start = Instant::now();
-    let err = Command::new("sh")
-        .args(["-c", "sleep 30 & wait"])
-        .timeout(Duration::from_millis(150))
-        .output()
-        .expect_err("timed out");
-    let elapsed = start.elapsed();
-
-    assert!(matches!(err, Error::TimedOut { .. }));
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "timeout waited for child tree: {elapsed:?}"
-    );
-}
-
-#[test]
-fn quiet_honors_timeout() {
-    if which("sh").is_none() || which("sleep").is_none() {
-        return;
-    }
-
-    let start = Instant::now();
-    let err = Command::new("sh")
-        .args(["-c", "sleep 30 & wait"])
-        .timeout(Duration::from_millis(150))
-        .quiet()
-        .expect_err("quiet timed out");
-    let elapsed = start.elapsed();
-
-    assert!(matches!(err, Error::TimedOut { .. }));
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "quiet timeout waited for child tree: {elapsed:?}"
-    );
-}
-
-#[test]
-fn logger_hooks_fire_on_isolated_commands() {
-    let seen = Arc::new(AtomicUsize::new(0));
-    let seen_ref = Arc::clone(&seen);
-
-    let mut cmd = Command::new("echo")
-        .arg("isolated-log-check")
-        .isolate_process_tree(true);
-    let _handle = cmd.add_logger(move |view: &CommandView| {
-        if view.program == "echo" && view.args == ["isolated-log-check"] {
-            seen_ref.fetch_add(1, Ordering::SeqCst);
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let on_drop = ReentrantDrop;
+    let handle = add_logger(move |view: &CommandView| {
+        let _ = &on_drop;
+        if view
+            .args
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("loggingProbe"))
+        {
+            seen.fetch_add(1, Ordering::Relaxed);
         }
     });
-
-    let output = cmd.output().expect("isolated echo");
-    assert!(output.is_ok());
-    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    write("loggingProbe")
+        .isolate_process_tree(true)
+        .output()
+        .unwrap();
+    assert!(handle.is_attached());
+    handle.detach();
+    handle.detach();
+    write("loggingProbe").output().unwrap();
+    assert!(!handle.is_attached());
+    assert_eq!(count.load(Ordering::Relaxed), 1);
 }
 
-static LOG_LOCK: Mutex<()> = Mutex::new(());
+#[test]
+fn owned_temp_cleanup_never_recursively_removes_unrelated_files() {
+    let dir = std::env::temp_dir().join(format!("neotales-exec-ownership-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let owned = dir.join("owned");
+    let unrelated = dir.join("unrelated");
+    fs::write(&owned, b"script").unwrap();
+    fs::write(&unrelated, b"caller data").unwrap();
+    write("ok")
+        .with_temp_file(unrelated.clone())
+        .status()
+        .unwrap();
+    assert_eq!(fs::read(&unrelated).unwrap(), b"caller data");
+    let result = write("ok").with_owned_temp_file(&owned, &dir).output();
+    assert!(matches!(result, Err(Error::TempCleanup { .. })));
+    assert!(!owned.exists());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"caller data");
+    fs::remove_file(unrelated).unwrap();
+    fs::remove_dir(dir).unwrap();
+}

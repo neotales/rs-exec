@@ -1,11 +1,12 @@
-//! Errors produced when rendering, parsing, or running a portable `.vrun` script.
+//! Errors produced when parsing or running a portable `.vrun` script.
 
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-/// An error returned while rendering, parsing, or running a script.
-#[derive(Debug)]
+use crate::arithmetic::ArithmeticError;
+
+/// An error returned while parsing or running a script.
 #[non_exhaustive]
 pub enum Error {
     /// A syntax error in the script source.
@@ -17,8 +18,16 @@ pub enum Error {
         /// Description of the syntax problem.
         message: String,
     },
-    /// Template parsing or rendering failed.
-    Template(String),
+    /// Checked integer arithmetic failed at the given source position.
+    Arithmetic(ArithmeticError),
+    /// A script tried to write or remove a read-only runtime variable.
+    ReadOnlyVariable,
+    /// The script-wide loop body entry budget was exhausted.
+    LoopLimit,
+    /// The script-wide time budget expired.
+    Timeout,
+    /// An intermediate value, input, or capture exceeded the transport budget.
+    IntermediateLimit,
     /// Environment variable expansion or parsing failed.
     Env(String),
     /// An external command or pipeline failed to spawn, wait, or exited abnormally.
@@ -48,16 +57,34 @@ impl fmt::Display for Error {
                 column,
                 message,
             } => write!(formatter, "parse error at {line}:{column}: {message}"),
-            Self::Template(message) => write!(formatter, "template error: {message}"),
+            Self::Arithmetic(error) => write!(
+                formatter,
+                "arithmetic error at {}:{}: {:?}",
+                error.span.line, error.span.column, error.kind
+            ),
+            Self::ReadOnlyVariable => formatter.write_str("read-only runtime variable"),
+            Self::LoopLimit => formatter.write_str("script loop iteration limit exceeded"),
+            Self::Timeout => formatter.write_str("script deadline expired"),
+            Self::IntermediateLimit => {
+                formatter.write_str("script intermediate byte limit exceeded")
+            }
             Self::Env(message) => write!(formatter, "environment error: {message}"),
             Self::Exec(error) => fmt::Display::fmt(error, formatter),
-            Self::Io {
-                path: Some(path),
-                source,
-            } => write!(formatter, "I/O error on {}: {source}", path.display()),
-            Self::Io { path: None, source } => write!(formatter, "I/O error: {source}"),
+            Self::Io { source, .. } => write!(formatter, "I/O error ({:?})", source.kind()),
             Self::Builtin { name, message } => write!(formatter, "{name}: {message}"),
         }
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Error({self})")
+    }
+}
+
+impl From<ArithmeticError> for Error {
+    fn from(error: ArithmeticError) -> Self {
+        Self::Arithmetic(error)
     }
 }
 

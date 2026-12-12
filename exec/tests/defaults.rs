@@ -1,16 +1,13 @@
-//! Integration tests for application-wide global [`CommandDefaults`].
+//! Resolution and precedence for application-wide and caller-owned defaults.
 
-#![cfg(unix)]
+mod support;
 
-use std::sync::Mutex;
 use std::time::Duration;
 
 use neotales_exec::{
-    Command, CommandDefaults, Error, OutputLimitPolicy, OutputStream, defaults, reset_defaults,
-    set_defaults, which,
+    CommandDefaults, Error, OutputLimitPolicy, OutputStream, defaults, reset_defaults, set_defaults,
 };
-
-static DEFAULTS_LOCK: Mutex<()> = Mutex::new(());
+use support::write;
 
 struct DefaultsResetGuard;
 
@@ -20,84 +17,121 @@ impl Drop for DefaultsResetGuard {
     }
 }
 
+// Keep global mutation in one test; caller-owned baselines never depend on it.
 #[test]
-fn global_defaults_apply_and_per_command_overrides_win() {
-    if which("sh").is_none() || which("sleep").is_none() {
-        return;
-    }
-
-    let _lock = DEFAULTS_LOCK.lock().expect("defaults lock");
+fn global_defaults_snapshot_once_and_resolve_per_stage() {
     let _reset = DefaultsResetGuard;
-
-    let initial = defaults();
-    assert_eq!(initial, CommandDefaults::default());
-
     let configured = CommandDefaults::new()
-        .max_output_bytes(16)
+        .max_output_bytes(4)
         .fail_on_output_limit(true)
-        .isolate_process_tree(true)
-        .timeout(Duration::from_millis(250));
-    let prev = set_defaults(configured);
-    assert_eq!(prev, initial);
+        .timeout(Duration::from_secs(10));
+    assert_eq!(set_defaults(configured), CommandDefaults::new());
     assert_eq!(defaults(), configured);
 
-    // Inherits global max_output_bytes + Abort policy.
-    let aborted = Command::new("sh")
-        .args(["-c", "printf '0123456789abcdefX'"])
-        .output()
-        .expect_err("inherits global limit abort");
     assert!(matches!(
-        aborted,
+        write("abcdef").output().unwrap_err(),
         Error::OutputTooLarge {
             stream: OutputStream::Stdout,
-            limit: 16,
+            limit: 4,
             ..
-        }
+        },
     ));
-
-    // Inherits global timeout.
-    let timed_out = Command::new("sh")
-        .args(["-c", "sleep 5"])
-        .output()
-        .expect_err("inherits global timeout");
-    assert!(matches!(timed_out, Error::TimedOut { .. }));
-
-    // Per-command Truncate policy overrides global Abort while keeping global max_output_bytes.
-    let truncated = Command::new("sh")
-        .args(["-c", "printf '0123456789abcdefX'"])
+    let out = write("abcdef")
         .output_limit_policy(OutputLimitPolicy::Truncate)
         .output()
-        .expect("per-command truncate overrides global abort");
-    assert!(truncated.is_ok());
-    assert_eq!(truncated.stdout, b"0123456789abcdef");
-    assert!(truncated.stdout_truncated);
+        .unwrap();
+    assert_eq!(out.stdout, b"abcd");
+    assert!(out.stdout_truncated);
+    assert_eq!(
+        write("abcdef").no_output_limit().output().unwrap().stdout,
+        b"abcdef"
+    );
+    assert_eq!(
+        write("abcdef").ignore_defaults().output().unwrap().stdout,
+        b"abcdef"
+    );
 
-    // Per-command no_output_limit() removes global limit.
-    let unlimited = Command::new("sh")
-        .args(["-c", "printf '0123456789abcdef0123456789abcdef'"])
-        .no_output_limit()
+    // Clearing a limit on one stage does not clear a limit inherited by another.
+    let result = write("x").no_output_limit().pipe(write("abcdef")).output();
+    assert!(matches!(
+        result,
+        Err(Error::OutputTooLarge { limit: 4, .. })
+    ));
+    let result = write("x").ignore_defaults().pipe(write("abcdef")).output();
+    assert!(matches!(
+        result,
+        Err(Error::OutputTooLarge { limit: 4, .. })
+    ));
+
+    let mut first = write("x");
+    let _logger = first.add_logger(|_| {
+        reset_defaults();
+    });
+    let result = first.pipe(write("abcdef")).output();
+    assert!(matches!(
+        result,
+        Err(Error::OutputTooLarge { limit: 4, .. })
+    ));
+    assert_eq!(defaults(), CommandDefaults::new());
+}
+
+#[test]
+fn explicit_pipeline_overrides_survive_both_append_orders() {
+    let base = CommandDefaults::new()
+        .max_output_bytes(5)
+        .fail_on_output_limit(true);
+    let write_ = || write("abcdef");
+    let overly_strict = || write("x").max_output_bytes(1).timeout(Duration::ZERO);
+    let pipeline = || write("x").pipe(write("x")).with_defaults(base);
+
+    let before = pipeline()
+        .max_output_bytes(3)
+        .fail_on_output_limit(false)
+        .no_timeout()
+        .pipe(overly_strict())
+        .pipe(write_())
         .output()
-        .expect("no_output_limit overrides global limit");
-    assert_eq!(unlimited.stdout.len(), 32);
-    assert!(!unlimited.stdout_truncated);
-
-    // Per-command no_timeout() removes global timeout.
-    let not_timed_out = Command::new("sh")
-        .args(["-c", "sleep 0.35 && printf 'done'"])
+        .unwrap();
+    let after = pipeline()
+        .pipe(overly_strict())
+        .pipe(write_())
+        .max_output_bytes(3)
+        .fail_on_output_limit(false)
         .no_timeout()
         .output()
-        .expect("no_timeout overrides global timeout");
-    assert_eq!(not_timed_out.text(), "done");
+        .unwrap();
+    assert_eq!(before.stdout, b"abc");
+    assert_eq!(after.stdout, before.stdout);
 
-    // ignore_defaults() opts out of all global settings.
-    let ignored = Command::new("sh")
-        .args([
-            "-c",
-            "sleep 0.35 && printf '0123456789abcdef0123456789abcdef'",
-        ])
-        .ignore_defaults()
+    let parsed = pipeline()
+        .no_output_limit()
+        .pipe_parse(if cfg!(windows) {
+            "cmd.exe /d /c exit"
+        } else {
+            "/bin/sh -c 'exit'"
+        })
+        .unwrap()
         .output()
-        .expect("ignore_defaults bypasses global defaults");
-    assert_eq!(ignored.stdout.len(), 32);
-    assert!(!ignored.stdout_truncated);
+        .unwrap();
+    assert_eq!(parsed.stage_count(), 3);
+}
+
+#[test]
+fn each_stage_can_choose_a_caller_owned_baseline() {
+    let generous = CommandDefaults::new().max_output_bytes(7);
+    let strict = CommandDefaults::new().max_output_bytes(1);
+    let out = write("x")
+        .ignore_defaults()
+        .pipe(write("abcdef").with_defaults(generous))
+        .with_defaults(strict)
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"abcdef");
+
+    let out = write("x")
+        .pipe(write("abcdef"))
+        .with_defaults(strict)
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"a");
 }

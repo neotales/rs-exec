@@ -1,13 +1,13 @@
-# Syntax Highlighting for `.vrun` Scripts
+# Syntax highlighting for `.vrun` scripts
 
 This directory contains editor syntax definitions for portable `neotales-exec-script` files
 (default extension `.vrun`).
 
-## Included Definitions
+## Included definitions
 
 | Editor / Tool | Files |
 | --- | --- |
-| TextMate (VS Code, Sublime Text, JetBrains IDEs, Shiki) | [vrun.tmLanguage.json](vrun.tmLanguage.json) |
+| TextMate (VS Code, Sublime Text, JetBrains IDEs, Shiki) | [vrun.tmLanguage.json](vscode/syntaxes/vrun.tmLanguage.json) |
 | VS Code local extension | [vscode/package.json](vscode/package.json), [vscode/language-configuration.json](vscode/language-configuration.json) |
 | Vim / Neovim | [vim/ftdetect/vrun.vim](vim/ftdetect/vrun.vim), [vim/syntax/vrun.vim](vim/syntax/vrun.vim) |
 
@@ -15,9 +15,9 @@ This directory contains editor syntax definitions for portable `neotales-exec-sc
 
 ### VS Code
 
-Copy `syntaxes/` into a local extension folder under `~/.vscode/extensions/neotales-vrun/`
-(preserving the relative path between `vscode/package.json` and `../vrun.tmLanguage.json`, or
-referencing the `syntaxes/vscode/` directory directly during development).
+Copy `syntaxes/vscode/` to `~/.vscode/extensions/neotales-vrun/` so `package.json` is directly
+inside the destination folder. Reload VS Code and open a `.vrun` file. The copied folder includes
+the language configuration and grammar, so it does not need the rest of the checkout.
 
 To associate a custom file extension (for example `.myrun`) with `.vrun` highlighting in VS Code
 `settings.json`:

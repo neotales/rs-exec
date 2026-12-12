@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 
 use crate::ast::{
-    CatchArm, CommandExpr, CompareOp, Condition, IfBranch, IfExpr, List, ListOp, MAX_NESTING_DEPTH,
-    Node, Pipeline, Redirect, Script, SwitchArm, SwitchExpr, TestOp, TryExpr, Word, WordPart,
+    CatchArm, CommandExpr, CompareOp, Condition, ForExpr, ForSource, IfBranch, IfExpr, List,
+    ListOp, MAX_NESTING_DEPTH, Node, Pipeline, Redirect, Script, SwitchArm, SwitchExpr, TestOp,
+    TryExpr, WhileExpr, Word, WordPart,
 };
 use crate::error::Error;
 use crate::lexer::{Token, TokenKind};
@@ -16,7 +17,7 @@ enum StopAt {
     RBrace,
 }
 
-pub(crate) fn parse_tokens_with_depth(tokens: &[Token], depth: usize) -> Result<Script, Error> {
+pub(crate) fn parse_tokens_with_depth(tokens: Vec<Token>, depth: usize) -> Result<Script, Error> {
     if depth > MAX_NESTING_DEPTH {
         return Err(Error::Parse {
             line: 1,
@@ -24,11 +25,31 @@ pub(crate) fn parse_tokens_with_depth(tokens: &[Token], depth: usize) -> Result<
             message: format!("maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"),
         });
     }
+    // Keep lightweight token previews for lookahead while moving each original word exactly once.
+    // In particular, previews never clone recursively nested command substitutions.
+    let mut previews = Vec::with_capacity(tokens.len());
+    let mut words = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let (kind, word) = match token.kind {
+            TokenKind::Word(word) => (TokenKind::Word(preview_word(&word)), Some(word)),
+            TokenKind::HereDoc(word) => (TokenKind::HereDoc(preview_word(&word)), Some(word)),
+            kind => (kind, None),
+        };
+        previews.push(Token {
+            kind,
+            line: token.line,
+            column: token.column,
+        });
+        words.push(word);
+    }
     let mut parser = Parser {
-        tokens,
+        tokens: &previews,
+        words,
         pos: 0,
         depth,
         switch_depth: 0,
+        loop_depth: 0,
+        speculative: false,
     };
     let script = parser.parse_script(StopAt::Eof)?;
     if let Some(token) = parser.peek() {
@@ -43,9 +64,12 @@ pub(crate) fn parse_tokens_with_depth(tokens: &[Token], depth: usize) -> Result<
 
 struct Parser<'a> {
     tokens: &'a [Token],
+    words: Vec<Option<Word>>,
     pos: usize,
     depth: usize,
     switch_depth: usize,
+    loop_depth: usize,
+    speculative: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -76,6 +100,17 @@ impl<'a> Parser<'a> {
         let tok = self.tokens.get(self.pos)?;
         self.pos += 1;
         Some(tok)
+    }
+
+    fn take_word_at(&mut self, pos: usize) -> Word {
+        if self.speculative {
+            match &self.tokens[pos].kind {
+                TokenKind::Word(word) | TokenKind::HereDoc(word) => word.clone(),
+                _ => unreachable!("word token"),
+            }
+        } else {
+            self.words[pos].take().expect("word consumed once")
+        }
     }
 
     fn skip_separators(&mut self) {
@@ -160,6 +195,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pipeline(&mut self) -> Result<Pipeline, Error> {
+        let mut negated = false;
+        while self.peek().is_some_and(|tok| token_is_keyword(tok, "!")) {
+            negated = !negated;
+            self.advance();
+        }
         let mut stages = vec![self.parse_node()?];
 
         while matches!(self.peek().map(|tok| &tok.kind), Some(TokenKind::Pipe)) {
@@ -168,7 +208,7 @@ impl<'a> Parser<'a> {
             stages.push(self.parse_node()?);
         }
 
-        Ok(Pipeline { stages })
+        Ok(Pipeline { negated, stages })
     }
 
     fn parse_node(&mut self) -> Result<Node, Error> {
@@ -185,7 +225,10 @@ impl<'a> Parser<'a> {
                 Some("if") => return self.parse_if(),
                 Some("try") => return self.parse_try(),
                 Some("switch") => return self.parse_switch(),
+                Some("for") => return self.parse_for(),
+                Some("while") => return self.parse_while(),
                 Some("break") => return self.parse_break(),
+                Some("continue") => return self.parse_continue(),
                 _ => {}
             }
         }
@@ -197,9 +240,9 @@ impl<'a> Parser<'a> {
             if self.is_redirect_start() {
                 redirects.push(self.parse_redirect()?);
             } else if let Some(tok) = self.peek()
-                && let TokenKind::Word(word) = &tok.kind
+                && matches!(&tok.kind, TokenKind::Word(_))
             {
-                words.push(word.clone());
+                words.push(self.take_word_at(self.pos));
                 self.advance();
             } else {
                 break;
@@ -228,9 +271,12 @@ impl<'a> Parser<'a> {
 
         // `break` only applies to a switch in the same script, not to a subshell group.
         let saved_switch_depth = self.switch_depth;
+        let saved_loop_depth = self.loop_depth;
         self.switch_depth = 0;
+        self.loop_depth = 0;
         let script = self.parse_script(StopAt::RParen);
         self.switch_depth = saved_switch_depth;
+        self.loop_depth = saved_loop_depth;
         let script = script?;
         self.leave_nesting();
         let Some(close) = self.peek() else {
@@ -405,7 +451,7 @@ impl<'a> Parser<'a> {
             let code = raw.parse::<i32>().map_err(|_| Error::Parse {
                 line: tok.line,
                 column: tok.column,
-                message: format!("invalid exit code '{raw}' after 'catch'"),
+                message: "invalid exit code after 'catch'".to_owned(),
             })?;
             if code == 0 {
                 return Err(Error::Parse {
@@ -438,11 +484,11 @@ impl<'a> Parser<'a> {
 
     fn parse_break(&mut self) -> Result<Node, Error> {
         let tok = self.advance().expect("checked break keyword");
-        if self.switch_depth == 0 {
+        if self.switch_depth == 0 && self.loop_depth == 0 {
             return Err(Error::Parse {
                 line: tok.line,
                 column: tok.column,
-                message: "'break' outside a switch".to_owned(),
+                message: "'break' outside a loop or switch".to_owned(),
             });
         }
         if let Some(next) = self.peek()
@@ -455,6 +501,130 @@ impl<'a> Parser<'a> {
             });
         }
         Ok(Node::Break)
+    }
+
+    fn parse_continue(&mut self) -> Result<Node, Error> {
+        let tok = self.advance().expect("checked continue");
+        if self.loop_depth == 0 {
+            return Err(Error::Parse {
+                line: tok.line,
+                column: tok.column,
+                message: "'continue' outside a loop".to_owned(),
+            });
+        }
+        if self
+            .peek()
+            .is_some_and(|next| matches!(next.kind, TokenKind::Word(_)))
+        {
+            return Err(Error::Parse {
+                line: tok.line,
+                column: tok.column,
+                message: "'continue' takes no arguments".to_owned(),
+            });
+        }
+        Ok(Node::Continue)
+    }
+
+    fn parse_while(&mut self) -> Result<Node, Error> {
+        let tok = self.advance().expect("checked while");
+        self.enter_nesting(tok.line, tok.column)?;
+        let condition = self.parse_condition()?;
+        self.loop_depth += 1;
+        let body = self.parse_brace_block(tok.line, tok.column);
+        self.loop_depth -= 1;
+        let body = body?;
+        self.leave_nesting();
+        let redirects = self.parse_trailing_redirects()?;
+        Ok(Node::While(WhileExpr {
+            condition,
+            body,
+            redirects,
+        }))
+    }
+
+    fn parse_for(&mut self) -> Result<Node, Error> {
+        let tok = self.advance().expect("checked for");
+        self.enter_nesting(tok.line, tok.column)?;
+        let name_word = self.expect_word("for")?;
+        let name = word_as_keyword(&name_word)
+            .filter(|name| {
+                let mut chars = name.chars();
+                chars
+                    .next()
+                    .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+                    && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+            })
+            .ok_or_else(|| Error::Parse {
+                line: tok.line,
+                column: tok.column,
+                message: "expected a variable name after 'for'".to_owned(),
+            })?
+            .to_owned();
+        if !self.peek().is_some_and(|next| token_is_keyword(next, "in")) {
+            return Err(Error::Parse {
+                line: tok.line,
+                column: tok.column,
+                message: "expected 'in' after loop variable".to_owned(),
+            });
+        }
+        self.advance();
+        let source = if self.peek().is_some_and(|t| token_is_keyword(t, "lines")) {
+            self.advance();
+            if self.peek().is_some_and(|t| t.kind == TokenKind::Lt) {
+                self.advance();
+                ForSource::LinesFile(self.expect_word("<")?)
+            } else {
+                let word = self.expect_word("lines")?;
+                match word.parts.as_slice() {
+                    [WordPart::CommandSubst(_)] => {
+                        let Some(WordPart::CommandSubst(script)) = word.parts.into_iter().next()
+                        else {
+                            unreachable!()
+                        };
+                        ForSource::LinesCommand(script)
+                    }
+                    _ => {
+                        return Err(Error::Parse {
+                            line: tok.line,
+                            column: tok.column,
+                            message: "expected command substitution after 'lines'".to_owned(),
+                        });
+                    }
+                }
+            }
+        } else if self.peek().is_some_and(|t| token_is_keyword(t, "glob")) {
+            self.advance();
+            ForSource::Glob(self.expect_word("glob")?)
+        } else {
+            let mut words = Vec::new();
+            while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Word(_))) {
+                words.push(self.expect_word("in")?);
+            }
+            let range = if let [word] = words.as_slice()
+                && let Some(raw) = word_as_keyword(word)
+            {
+                parse_range(raw).map_err(|()| Error::Parse {
+                    line: tok.line,
+                    column: tok.column,
+                    message: "range endpoint exceeds signed 64-bit limits".to_owned(),
+                })?
+            } else {
+                None
+            };
+            range.unwrap_or(ForSource::Words(words))
+        };
+        self.loop_depth += 1;
+        let body = self.parse_brace_block(tok.line, tok.column);
+        self.loop_depth -= 1;
+        let body = body?;
+        self.leave_nesting();
+        let redirects = self.parse_trailing_redirects()?;
+        Ok(Node::For(ForExpr {
+            name,
+            source,
+            body,
+            redirects,
+        }))
     }
 
     fn parse_switch(&mut self) -> Result<Node, Error> {
@@ -542,7 +712,7 @@ impl<'a> Parser<'a> {
                 message: "expected a switch subject".to_owned(),
             });
         };
-        let TokenKind::Word(subject) = &subject_tok.kind else {
+        let TokenKind::Word(_) = &subject_tok.kind else {
             return Err(Error::Parse {
                 line: subject_tok.line,
                 column: subject_tok.column,
@@ -552,7 +722,7 @@ impl<'a> Parser<'a> {
                 ),
             });
         };
-        let subject = subject.clone();
+        let subject = self.take_word_at(self.pos);
         self.advance();
 
         let Some(close) = self.peek() else {
@@ -703,10 +873,11 @@ impl<'a> Parser<'a> {
                     ),
                 });
             };
-            let mut parts = word.parts.clone();
+            let unquoted = word.unquoted;
+            let colon = word_has_trailing_colon(word);
+            let mut parts = self.take_word_at(self.pos).parts;
             self.advance();
 
-            let colon = word_has_trailing_colon(word);
             if colon {
                 parts.pop();
             }
@@ -726,7 +897,7 @@ impl<'a> Parser<'a> {
             if parts.is_empty() {
                 continue;
             }
-            labels.push(Word { parts });
+            labels.push(Word { parts, unquoted });
             if colon {
                 break;
             }
@@ -899,6 +1070,8 @@ impl<'a> Parser<'a> {
             let open_col = tok.column;
             self.enter_nesting(open_line, open_col)?;
             self.advance();
+            let was_speculative = self.speculative;
+            self.speculative = true;
             if let Ok(inner) = self.parse_cond_or()
                 && let Some(close) = self.peek()
                 && close.kind == TokenKind::RParen
@@ -913,12 +1086,27 @@ impl<'a> Parser<'a> {
                             | TokenKind::ErrGt
                             | TokenKind::ErrGtGt
                             | TokenKind::Lt
+                            | TokenKind::StderrToStdout
+                            | TokenKind::BothCreate
+                            | TokenKind::BothAppend
+                            | TokenKind::HereString
+                            | TokenKind::HereDoc(_)
                     )
                 ) {
+                    self.speculative = was_speculative;
                     self.leave_nesting();
-                    return Ok(inner);
+                    if was_speculative {
+                        return Ok(inner);
+                    }
+                    self.pos = saved_pos + 1;
+                    self.enter_nesting(open_line, open_col)?;
+                    let actual = self.parse_cond_or()?;
+                    self.advance(); // the preview already verified the closing parenthesis
+                    self.leave_nesting();
+                    return Ok(actual);
                 }
             }
+            self.speculative = was_speculative;
             self.pos = saved_pos;
             self.depth = saved_depth;
         }
@@ -963,34 +1151,37 @@ impl<'a> Parser<'a> {
             "-d" => TestOp::Dir,
             "-z" => TestOp::Empty,
             "-n" => TestOp::NonEmpty,
+            "-s" => TestOp::NonEmptyFile,
+            "-L" => TestOp::Symlink,
+            "-x" => TestOp::Executable,
             _ => return None,
         };
         let second = self.peek_at(1)?;
-        let TokenKind::Word(operand) = &second.kind else {
+        let TokenKind::Word(_) = &second.kind else {
             return None;
         };
         if !self.is_cond_terminator(2) {
             return None;
         }
-        let operand = operand.clone();
+        let operand = self.take_word_at(self.pos + 1);
         self.advance();
         self.advance();
         Some(Condition::Test { op, operand })
     }
 
     fn try_parse_comparison(&mut self) -> Option<Condition> {
-        let TokenKind::Word(left) = &self.peek()?.kind else {
+        let TokenKind::Word(_) = &self.peek()?.kind else {
             return None;
         };
         let op = token_compare_op(&self.peek_at(1)?.kind)?;
-        let TokenKind::Word(right) = &self.peek_at(2)?.kind else {
+        let TokenKind::Word(_) = &self.peek_at(2)?.kind else {
             return None;
         };
         if !self.is_cond_terminator(3) {
             return None;
         }
-        let left = left.clone();
-        let right = right.clone();
+        let left = self.take_word_at(self.pos);
+        let right = self.take_word_at(self.pos + 2);
         self.advance();
         self.advance();
         self.advance();
@@ -1027,6 +1218,11 @@ impl<'a> Parser<'a> {
                     | TokenKind::ErrGt
                     | TokenKind::ErrGtGt
                     | TokenKind::Lt
+                    | TokenKind::StderrToStdout
+                    | TokenKind::BothCreate
+                    | TokenKind::BothAppend
+                    | TokenKind::HereString
+                    | TokenKind::HereDoc(_)
             )
         )
     }
@@ -1038,6 +1234,11 @@ impl<'a> Parser<'a> {
             TokenKind::GtGt => Ok(Redirect::StdoutAppend(self.expect_word(">>")?)),
             TokenKind::ErrGt => Ok(Redirect::StderrCreate(self.expect_word("2>")?)),
             TokenKind::ErrGtGt => Ok(Redirect::StderrAppend(self.expect_word("2>>")?)),
+            TokenKind::StderrToStdout => Ok(Redirect::StderrToStdout),
+            TokenKind::BothCreate => Ok(Redirect::BothCreate(self.expect_word("&>")?)),
+            TokenKind::BothAppend => Ok(Redirect::BothAppend(self.expect_word("&>>")?)),
+            TokenKind::HereString => Ok(Redirect::HereString(self.expect_word("<<<")?)),
+            TokenKind::HereDoc(_) => Ok(Redirect::HereDoc(self.take_word_at(self.pos - 1))),
             TokenKind::Lt => {
                 if let Some(tok) = self.peek()
                     && tok.kind == TokenKind::LParen
@@ -1046,7 +1247,13 @@ impl<'a> Parser<'a> {
                     let open_col = tok.column;
                     self.enter_nesting(open_line, open_col)?;
                     self.advance();
+                    let saved_switch_depth = self.switch_depth;
+                    let saved_loop_depth = self.loop_depth;
+                    self.switch_depth = 0;
+                    self.loop_depth = 0;
                     let script = self.parse_script(StopAt::RParen);
+                    self.switch_depth = saved_switch_depth;
+                    self.loop_depth = saved_loop_depth;
                     self.leave_nesting();
                     let script = script?;
                     let Some(close) = self.peek() else {
@@ -1087,8 +1294,8 @@ impl<'a> Parser<'a> {
         let Some(tok) = self.peek() else {
             return Err(self.eof_error(&format!("expected path after '{operator}'")));
         };
-        if let TokenKind::Word(word) = &tok.kind {
-            let word = word.clone();
+        if let TokenKind::Word(_) = &tok.kind {
+            let word = self.take_word_at(self.pos);
             self.advance();
             Ok(word)
         } else {
@@ -1121,9 +1328,29 @@ impl<'a> Parser<'a> {
 }
 
 fn word_as_keyword(word: &Word) -> Option<&str> {
+    if !word.unquoted {
+        return None;
+    }
     match word.parts.as_slice() {
         [WordPart::Expandable(text)] => Some(text.as_str()),
         _ => None,
+    }
+}
+
+fn preview_word(word: &Word) -> Word {
+    Word {
+        unquoted: word.unquoted,
+        parts: word
+            .parts
+            .iter()
+            .map(|part| match part {
+                WordPart::Literal(text) => WordPart::Literal(text.clone()),
+                WordPart::Expandable(text) => WordPart::Expandable(text.clone()),
+                WordPart::CommandSubst(_) => WordPart::CommandSubst(Script::default()),
+                WordPart::AllArgs => WordPart::AllArgs,
+                WordPart::Arithmetic(_) => WordPart::Literal(String::new()),
+            })
+            .collect(),
     }
 }
 
@@ -1136,6 +1363,9 @@ fn token_keyword_trimmed(token: &Token) -> Option<&str> {
     let TokenKind::Word(word) = &token.kind else {
         return None;
     };
+    if !word.unquoted {
+        return None;
+    }
     match word.parts.as_slice() {
         [WordPart::Expandable(text)] => Some(text.as_str()),
         [WordPart::Expandable(text), WordPart::Literal(punct)] if punct == ":" || punct == "," => {
@@ -1163,6 +1393,9 @@ fn is_fallthrough_statement(list: &List) -> bool {
 }
 
 fn is_fallthrough_word(word: &Word) -> bool {
+    if !word.unquoted {
+        return false;
+    }
     match word.parts.as_slice() {
         [WordPart::Expandable(text)] => text == "fallthrough",
         [WordPart::Expandable(text), WordPart::Literal(punct)] => {
@@ -1222,6 +1455,11 @@ fn describe_token(kind: &TokenKind) -> &'static str {
         TokenKind::Ge => "'>='",
         TokenKind::ErrGt => "'2>'",
         TokenKind::ErrGtGt => "'2>>'",
+        TokenKind::StderrToStdout => "'2>&1'",
+        TokenKind::BothCreate => "'&>'",
+        TokenKind::BothAppend => "'&>>'",
+        TokenKind::HereString => "'<<<'",
+        TokenKind::HereDoc(_) => "here-document",
         TokenKind::Lt => "'<'",
         TokenKind::Le => "'<='",
         TokenKind::LParen => "'('",
@@ -1231,4 +1469,26 @@ fn describe_token(kind: &TokenKind) -> &'static str {
         TokenKind::Semi => "';'",
         TokenKind::Newline => "newline",
     }
+}
+
+fn parse_range(raw: &str) -> Result<Option<ForSource>, ()> {
+    let Some((start, end)) = raw.split_once("..") else {
+        return Ok(None);
+    };
+    let (inclusive, end) = match end.strip_prefix('=') {
+        Some(end) => (true, end),
+        None => (false, end),
+    };
+    let signed_decimal = |text: &str| {
+        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    if !signed_decimal(start) || !signed_decimal(end) {
+        return Ok(None);
+    }
+    Ok(Some(ForSource::Range {
+        start: start.parse().map_err(|_| ())?,
+        end: end.parse().map_err(|_| ())?,
+        inclusive,
+    }))
 }
