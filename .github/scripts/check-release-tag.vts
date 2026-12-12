@@ -1,0 +1,29 @@
+import { execSync } from "vael:exec";
+import { writeFileSync } from "node:fs";
+import process from "node:process";
+
+const expected = new Set(["neotales-exec", "neotales-run-script", "neotales-exec-script"]);
+const tag = process.env.TAG;
+if (!tag) { console.error("::error::TAG environment variable is required"); process.exit(1); }
+const result = execSync(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], { stdout: "piped", stderr: "inherit" });
+if (!result.success) process.exit(result.code || 1);
+const metadata = JSON.parse(result.text()) as { packages: Array<{ id:string; name:string; version:string; publish:null|string[]; dependencies:Array<{name:string;req:string;kind:string|null}> }>; workspace_members:string[] };
+const members = new Set(metadata.workspace_members);
+const packages = metadata.packages.filter(p => members.has(p.id));
+const publishable = packages.filter(p => p.publish === null || p.publish.includes("crates-io"));
+const names = new Set(publishable.map(p => p.name));
+if (publishable.length !== 3 || names.size !== 3 || [...expected].some(n => !names.has(n))) {
+  console.error(`::error::expected exactly the three publishable workspace crates: ${[...names].join(", ")}`); process.exit(1);
+}
+const versions = new Set(publishable.map(p => p.version));
+if (versions.size !== 1) { console.error("::error::publishable crate versions differ"); process.exit(1); }
+const version = publishable[0]!.version;
+if (version.includes("-") || version.includes("+")) { console.error(`::error::release version ${version} must not be prerelease or build metadata`); process.exit(1); }
+if (tag !== `v${version}`) { console.error(`::error::tag ${tag} does not match v${version}`); process.exit(1); }
+for (const dependent of ["neotales-run-script", "neotales-exec-script"]) {
+  const pkg = publishable.find(p => p.name === dependent)!;
+  const dep = pkg.dependencies.find(d => d.name === "neotales-exec" && d.kind === null);
+  if (dep?.req !== `=${version}`) { console.error(`::error::${dependent} dependency neotales-exec must be =${version}`); process.exit(1); }
+}
+console.log(`tag: ${tag}; version: ${version}`);
+if (process.env.GITHUB_OUTPUT) writeFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`, { flag: "a" });

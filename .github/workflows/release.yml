@@ -8,11 +8,6 @@ name: release
 # crates.io cannot bootstrap a crate this way. The first publish of a new crate
 # is manual, through ~/work/rs/publish.sh. See RELEASE.md.
 #
-# The crates are not independent. `neotales-run-script` and
-# `neotales-exec-script` name `neotales-exec` as a version dependency, so exec
-# must reach crates.io first and every later upload of the script crates needs
-# that exact exec version to be visible.
-#
 # The publish job sets no GitHub environment on purpose. The trusted publisher
 # saved on crates.io for this organisation has an empty environment, and
 # crates.io compares that field with the job's, so an environment on either side
@@ -36,14 +31,15 @@ env:
 
 jobs:
   # Runs on both triggers. On workflow_dispatch this job is the whole release:
-  # checks and a `cargo publish --dry-run` of neotales-exec, never a real
-  # publish.
+  # checks and package verification, never a real publish.
   check:
     name: pre-publish checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -55,131 +51,98 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --workspace --all-targets --all-features --locked
 
       # `--all-targets` does not run doctests, and the README samples are the
-      # supported front door for both crates.
+      # supported glue for all three crates.
       - name: Doctests
-        run: cargo test --workspace --doc --all-features
+        run: cargo test --workspace --doc --all-features --locked
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --workspace --all-features --no-deps --locked
 
-      # A manual dry run packages neotales-exec only. Packaging
-      # neotales-run-script and neotales-exec-script rewrites the path
-      # dependency to `neotales-exec = "<version>"`, so the dry run can only pass
-      # once that version exists on crates.io; it starts after the first manual
-      # exec upload. A tag run adds them when the exec version is already
-      # published, which is the re-run case; otherwise exec is uploaded later in
-      # this same run.
-      - name: Package without publishing
+      - name: Verify all three staged packages
+        run: cargo package --workspace --locked
+
+      - name: Test unpacked core package doctests
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/core-packages"
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+          for package in neotales-exec; do
+            version=$(jq -er --arg package "$package" '.packages[] | select(.name == $package) | .version' <<<"$metadata")
+            tar -xzf "target/package/$package-$version.crate" -C "$RUNNER_TEMP/core-packages"
+            (cd "$RUNNER_TEMP/core-packages/$package-$version" && cargo test --doc --locked)
+          done
 
+      - name: Dry-run publishing
+        run: |
+          set -euo pipefail
           cargo publish -p neotales-exec --dry-run --locked
-
-          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
-            echo "manual run: script crates are packaged once neotales-exec is on crates.io"
-            exit 0
-          fi
-
-          version=$(python3 - <<'PY'
-          import tomllib
-
-          with open("exec/Cargo.toml", "rb") as handle:
-              print(tomllib.load(handle)["package"]["version"])
-          PY
-          )
-
-          code=$(curl -sS -o /dev/null -w '%{http_code}' \
-            -H 'User-Agent: neotales-release (https://github.com/neotales)' \
-            "https://crates.io/api/v1/crates/neotales-exec/${version}" || echo 000)
-
-          if [ "$code" = "200" ]; then
-            cargo publish -p neotales-run-script --dry-run --locked
-            cargo publish -p neotales-exec-script --dry-run --locked
-          else
-            echo "neotales-exec ${version} is not on crates.io yet; skipping the script crate dry runs"
-          fi
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "neotales-exec") | .version')
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -H 'User-Agent: neotales-release (https://github.com/neotales)' "https://crates.io/api/v1/crates/neotales-exec/${version}") || { echo "::error::crates.io lookup failed"; exit 1; }
+          case "$status" in
+            200)
+              cargo publish -p neotales-run-script --dry-run --locked
+              cargo publish -p neotales-exec-script --dry-run --locked
+              ;;
+            404) echo "neotales-exec $version is not yet published; skipping dependent dry runs" ;;
+            *) echo "::error::unexpected crates.io HTTP status $status"; exit 1 ;;
+          esac
 
   version:
     name: tag matches the crate version
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-version
+
+      - uses: ./.github/actions/setup-vjs
 
       - name: Compare the tag with all manifests
+        id: version
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import sys
-          import tomllib
+        run: vjs .github/scripts/check-release-tag.vts
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
-          manifests = {
-              "neotales-exec": "exec/Cargo.toml",
-              "neotales-run-script": "run-script/Cargo.toml",
-              "neotales-exec-script": "exec-script/Cargo.toml",
-          }
-
-          versions = {}
-          for name, path in manifests.items():
-              with open(path, "rb") as handle:
-                  package = tomllib.load(handle).get("package")
-              if not isinstance(package, dict):
-                  sys.exit(f"{path} has no [package] table")
-              version = package.get("version")
-              if not isinstance(version, str):
-                  sys.exit(
-                      f"{path} [package] version is not a literal string. "
-                      "Each crate must carry the published version."
-                  )
-              versions[name] = version
-
-          tag = os.environ["TAG"]
-          print(f"tag: {tag}")
-          for name, version in versions.items():
-              print(f"{name}: {version}")
-
-          distinct = set(versions.values())
-          if len(distinct) != 1:
-              print(f"::error::the crates carry different versions: {versions}")
-              sys.exit(1)
-
-          expected = f"v{distinct.pop()}"
-          if tag != expected:
-              print(f"::error::tag {tag} does not match {expected}")
-              sys.exit(1)
-
-          for dep_crate, path in (
-              ("neotales-run-script", "run-script/Cargo.toml"),
-              ("neotales-exec-script", "exec-script/Cargo.toml"),
-          ):
-              with open(path, "rb") as handle:
-                  dep = tomllib.load(handle).get("dependencies", {}).get("neotales-exec")
-              dep_ver = dep.get("version") if isinstance(dep, dict) else dep if isinstance(dep, str) else None
-              if not isinstance(dep_ver, str) or dep_ver.lstrip("=") != versions["neotales-exec"]:
-                  print(
-                      f"::error::{path} dependencies.neotales-exec version ({dep_ver!r}) "
-                      f"does not match neotales-exec ({versions['neotales-exec']})"
-                  )
-                  sys.exit(1)
-          PY
+  security:
+    name: tagged security checks
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-security
+      - name: Install cargo-deny 0.20.2
+        run: cargo install cargo-deny --version 0.20.2 --locked
+      - name: Install cargo-audit 0.22.2
+        run: cargo install cargo-audit --version 0.22.2 --locked
+      - run: cargo audit --file Cargo.lock
+      - run: cargo deny --locked check
 
   publish:
     name: publish to crates.io
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, version]
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, version, security]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     # No GitHub environment, deliberately. The trusted publisher stored on
     # crates.io for this organisation has an empty environment, and crates.io
@@ -192,6 +155,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -211,90 +176,58 @@ jobs:
       # each matching crate id on that token. A missing config rejects that
       # crate only; do not treat that as index lag.
       #
-      # The order matters: `neotales-exec-script` depends on `neotales-exec` by
-      # version, so exec goes first and the index has to carry it before exec-script
-      # is accepted. A re-run skips a version already on crates.io. Do not
+      # Publish the core before both dependent crates.
+      # A re-run skips a version already on crates.io. Do not
       # republish, and do not delete or move the tag.
-      - name: Publish neotales-exec, then neotales-run-script and neotales-exec-script
+      - name: Publish all three crates
         env:
+          VERSION: ${{ needs.version.outputs.version }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
 
-          version_of() {
-            python3 - "$1" <<'PY'
-          import sys
-          import tomllib
-          with open(sys.argv[1], "rb") as handle:
-              version = tomllib.load(handle)["package"]["version"]
-          if not isinstance(version, str):
-              raise SystemExit(f"{sys.argv[1]} version is not a string")
-          print(version)
-          PY
-          }
-
-          registry_has() {
+          registry_status() {
             local crate="$1" version="$2" code
             code=$(curl -sS -o /dev/null -w '%{http_code}' \
               -H 'User-Agent: neotales-release (https://github.com/neotales)' \
-              "https://crates.io/api/v1/crates/${crate}/${version}" || echo 000)
-            [ "$code" = "200" ]
-          }
-
-          index_lag_for_exec() {
-            local output="$1"
-            if printf '%s\n' "$output" | grep -F 'no matching package named `neotales-exec` found' >/dev/null; then
-              return 0
-            fi
-            if printf '%s\n' "$output" | grep -F 'failed to select a version for the requirement' >/dev/null \
-              && printf '%s\n' "$output" | grep -F "candidate versions found which didn't match" >/dev/null \
-              && { printf '%s\n' "$output" | grep -F '`neotales-exec = ' >/dev/null \
-                || printf '%s\n' "$output" | grep -F '`neotales-exec`' >/dev/null; }; then
-              return 0
-            fi
-            return 1
+              "https://crates.io/api/v1/crates/${crate}/${version}") || return 1
+            printf '%s' "$code"
           }
 
           publish_crate() {
-            local package="$1" manifest="$2" version attempt output status
-            version=$(version_of "$manifest")
-            if registry_has "$package" "$version"; then
+            local package="$1" version="$VERSION" status
+            status=$(registry_status "$package" "$version") || { echo "::error::registry lookup failed"; return 1; }
+            if [[ "$status" == 200 ]]; then
               echo "$package $version is already on crates.io; not publishing again"
               return 0
+            elif [[ "$status" != 404 ]]; then
+              echo "::error::unexpected crates.io HTTP status $status"
+              return 1
             fi
             for attempt in $(seq 1 15); do
               set +e
-              output=$(cargo publish -p "$package" --locked 2>&1)
-              status=$?
+              output=$(cargo publish -p "$package" --locked 2>&1); result=$?
               set -e
               printf '%s\n' "$output"
-              if [ "$status" -eq 0 ]; then
-                echo "uploaded $package $version"
-                return 0
+              if [[ $result == 0 ]]; then return 0; fi
+              if grep -Fq 'already uploaded' <<<"$output"; then
+                status=$(registry_status "$package" "$version") || { echo "::error::registry lookup failed after upload"; return 1; }
+                if [[ "$status" == 200 ]]; then return 0; fi
+                echo "::error::upload not confirmed by crates.io (HTTP $status)"
+                return 1
               fi
-              if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
-                echo "$package $version already uploaded; not publishing again"
-                return 0
-              fi
-              if printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
-                echo "rate-limited publishing $package (attempt $attempt); waiting 20s"
-                sleep 20
-                continue
-              fi
-              if [ "$package" != "neotales-exec" ] && index_lag_for_exec "$output"; then
-                echo "neotales-exec index lag publishing $package (attempt $attempt); waiting 20s"
-                sleep 20
-                continue
-              fi
-              echo "publish of $package failed for a reason other than rate limiting or neotales-exec index lag"
+              if grep -Eiq '429|rate limit|too many requests' <<<"$output"; then sleep 20; continue; fi
+              if [[ "$package" != neotales-exec ]] && {
+                grep -Fq 'no matching package named `neotales-exec` found' <<<"$output" ||
+                { grep -Fq 'failed to select a version for the requirement' <<<"$output" &&
+                  grep -Fq "candidate versions found which didn't match" <<<"$output" &&
+                  { grep -Fq '`neotales-exec = ' <<<"$output" || grep -Fq '`neotales-exec`' <<<"$output"; }; }
+              }; then sleep 20; continue; fi
               return 1
             done
-            echo "publish of $package did not succeed after retries"
             return 1
           }
 
-          # exec first: the script crates' packaged manifests name it by version, and
-          # cargo will reject their upload while that version is absent from the index.
-          publish_crate neotales-exec exec/Cargo.toml
-          publish_crate neotales-run-script run-script/Cargo.toml
-          publish_crate neotales-exec-script exec-script/Cargo.toml
+          publish_crate neotales-exec
+          publish_crate neotales-run-script
+          publish_crate neotales-exec-script
