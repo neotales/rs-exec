@@ -9,12 +9,14 @@ use neotales_exec::{CommandView, add_logger, which};
 use neotales_exec_script::{DEFAULT_EXTENSION, Error, Runner, Script};
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     std::env::temp_dir().join(format!(
-        "{prefix}-{}-{}",
+        "{prefix}-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos())
+            .map_or(0, |duration| duration.as_nanos()),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }
 
