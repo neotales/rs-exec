@@ -161,6 +161,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release-publish
+          use-cache: "false"
 
       # Fails when the crate does not exist on crates.io yet, or when the
       # trusted publisher does not match this repository, this workflow file and

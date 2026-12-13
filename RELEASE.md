@@ -29,11 +29,15 @@ git push origin v0.1.0
 
 ## Tagged publish
 
-The release workflow must check the tag against all three versions and both exact sibling
-requirements. The `check` job verifies all three packages and the unpacked core doctests.
+The release workflow checks the tag against all three versions, both exact sibling workspace
+paths, and the locked normal dependency graph for prereleases. A mismatch, unresolved graph,
+or prerelease dependency blocks publication; correct the manifests or lockfile and follow the
+tag recovery rules below. The `check` job verifies all three packages and the unpacked core doctests.
 The tagged `security` job must pass `cargo audit --file Cargo.lock` and `cargo deny --locked check`
 before the OIDC publish job can run. Only a push of the matching tag may publish; a manual
 dispatch is a read-only verification run, even on a release tag.
+The OIDC publish job does not restore or save the Rust build cache. Its `cargo publish`
+commands still perform verification and are not bound to the independently checked package bytes.
 
 Publish in dependency order:
 

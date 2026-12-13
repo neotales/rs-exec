@@ -1,5 +1,6 @@
 import { execSync } from "vael:exec";
-import { writeFileSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import process from "node:process";
 
 const expected = new Set(["neotales-exec", "neotales-run-script", "neotales-exec-script"]);
@@ -7,7 +8,7 @@ const tag = process.env.TAG;
 if (!tag) { console.error("::error::TAG environment variable is required"); process.exit(1); }
 const result = execSync(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], { stdout: "piped", stderr: "inherit" });
 if (!result.success) process.exit(result.code || 1);
-const metadata = JSON.parse(result.text()) as { packages: Array<{ id:string; name:string; version:string; publish:null|string[]; dependencies:Array<{name:string;req:string;kind:string|null}> }>; workspace_members:string[] };
+const metadata = JSON.parse(result.text()) as { packages: Array<{ id:string; name:string; version:string; manifest_path:string; publish:null|string[]; dependencies:Array<{name:string;req:string;kind:string|null;path:string|null}> }>; workspace_members:string[] };
 const members = new Set(metadata.workspace_members);
 const packages = metadata.packages.filter(p => members.has(p.id));
 const publishable = packages.filter(p => p.publish === null || p.publish.includes("crates-io"));
@@ -20,10 +21,40 @@ if (versions.size !== 1) { console.error("::error::publishable crate versions di
 const version = publishable[0]!.version;
 if (version.includes("-") || version.includes("+")) { console.error(`::error::release version ${version} must not be prerelease or build metadata`); process.exit(1); }
 if (tag !== `v${version}`) { console.error(`::error::tag ${tag} does not match v${version}`); process.exit(1); }
+const execDirectory = realpathSync(dirname(publishable.find(p => p.name === "neotales-exec")!.manifest_path));
 for (const dependent of ["neotales-run-script", "neotales-exec-script"]) {
   const pkg = publishable.find(p => p.name === dependent)!;
   const dep = pkg.dependencies.find(d => d.name === "neotales-exec" && d.kind === null);
-  if (dep?.req !== `=${version}`) { console.error(`::error::${dependent} dependency neotales-exec must be =${version}`); process.exit(1); }
+  if (dep?.req !== `=${version}` || !dep.path || realpathSync(dep.path) !== execDirectory) {
+    console.error(`::error::${dependent} dependency neotales-exec must be =${version} and point to the workspace exec directory`); process.exit(1);
+  }
+}
+if (!version.includes("-")) {
+  const resolved = execSync(["cargo", "metadata", "--locked", "--format-version", "1"], { stdout: "piped", stderr: "inherit" });
+  if (!resolved.success) process.exit(resolved.code || 1);
+  const graph = JSON.parse(resolved.text()) as {
+    packages:Array<{id:string;name:string;version:string}>;
+    resolve:{nodes:Array<{id:string;deps:Array<{pkg:string;dep_kinds:Array<{kind:string|null}>}>}>}|null;
+  };
+  if (!graph.resolve) { console.error("::error::cargo metadata did not resolve dependencies"); process.exit(1); }
+  const nodes = new Map(graph.resolve.nodes.map(node => [node.id, node]));
+  const resolvedPackages = new Map(graph.packages.map(pkg => [pkg.id, pkg]));
+  const pending = [...members];
+  const visited = new Set<string>();
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    const pkg = resolvedPackages.get(id);
+    const node = nodes.get(id);
+    if (!pkg || !node) { console.error(`::error::missing resolved package or node: ${id}`); process.exit(1); }
+    if (pkg.version.includes("-")) {
+      console.error(`::error::prerelease normal dependency ${pkg.name} ${pkg.version}`); process.exit(1);
+    }
+    for (const dep of node.deps) {
+      if (dep.dep_kinds.some(kind => kind.kind === null)) pending.push(dep.pkg);
+    }
+  }
 }
 console.log(`tag: ${tag}; version: ${version}`);
 if (process.env.GITHUB_OUTPUT) writeFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`, { flag: "a" });
