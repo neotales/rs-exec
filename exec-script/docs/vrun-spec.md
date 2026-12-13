@@ -270,10 +270,11 @@ are rejected before file effects. `rm`, `cp`, `mv`, and `touch` reject empty ope
 rejects operands whose last path component is `.` or `..`. These `rm` checks apply to all operands
 before resolving paths or deleting anything, even with `-f`. `cp` and `mv` use the source basename
 under an existing destination directory, but do not follow a directory symlink as that directory.
-Trailing separators on symlink operands do not make them directories: `rm` and `mv` refuse
-those operands, and `cp` and `touch` still reject the links. Filesystem utilities resolve
-relative paths from script cwd. They do
-not provide filesystem confinement or protection against concurrent path replacement.
+A trailing path separator requires a real directory for `rm`, `cp`, and `mv`. `rm -f` still
+ignores a missing entry, but rejects an existing non-directory with a trailing separator. `touch`
+does not accept trailing-separator operands: it only creates or updates regular files.
+Filesystem utilities resolve relative paths from script cwd. They do not provide filesystem
+confinement or protection against concurrent path replacement.
 
 ## Resource limits and errors
 

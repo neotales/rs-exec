@@ -684,23 +684,27 @@ fn walk_rm(args: &[String], cwd: &Path, limits: &Limits) -> Result<(), Error> {
     let mut visits = 0usize;
     for raw in paths {
         let (path, had_separator) = filesystem_operand(cwd, raw);
-        check_components(&path, true, limits)?;
+        let operation_path = resolve_script_path(cwd, raw);
+        check_components(&operation_path, true, limits)?;
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(walk_error()),
         };
+        if had_separator && !metadata.is_dir() && !is_link(&metadata) {
+            return Err(walk_error());
+        }
         if is_link(&metadata) {
             if had_separator {
                 return Err(walk_error());
             }
         } else {
-            let canonical = std::fs::canonicalize(&path).map_err(|_| walk_error())?;
+            let canonical = std::fs::canonicalize(&operation_path).map_err(|_| walk_error())?;
             if canonical.parent().is_none() {
                 return Err(walk_error());
             }
         }
-        let mut stack = vec![(path, false)];
+        let mut stack = vec![(operation_path, false)];
         while let Some((p, post)) = stack.pop() {
             limits.check()?;
             visits += 1;
@@ -750,10 +754,33 @@ fn walk_cp(args: &[String], cwd: &Path, limits: &Limits) -> Result<(), Error> {
     if paths.iter().any(|path| path.is_empty()) {
         return Err(walk_error());
     }
-    let (src, _) = filesystem_operand(cwd, paths[0]);
-    let (mut dst, _) = filesystem_operand(cwd, paths[1]);
+    let (src_inspect, src_had_separator) = filesystem_operand(cwd, paths[0]);
+    let (dst_inspect, dst_had_separator) = filesystem_operand(cwd, paths[1]);
+    let src = resolve_script_path(cwd, paths[0]);
+    let mut dst = resolve_script_path(cwd, paths[1]);
+    if src_had_separator
+        && src_inspect
+            .symlink_metadata()
+            .is_ok_and(|meta| is_link(&meta))
+    {
+        return Err(walk_error());
+    }
+    if dst_had_separator
+        && dst_inspect
+            .symlink_metadata()
+            .is_ok_and(|meta| is_link(&meta))
+    {
+        return Err(walk_error());
+    }
+    // Keep the trailing separator on the operand used for I/O: it requires a directory.
+    if src_had_separator && !src.is_dir() {
+        return Err(walk_error());
+    }
     check_components(&src, false, limits)?;
     check_components(&dst, false, limits)?;
+    if dst_had_separator && !dst.is_dir() {
+        return Err(walk_error());
+    }
     if dst.is_dir() {
         dst.push(src.file_name().ok_or_else(walk_error)?);
     }
@@ -865,12 +892,20 @@ fn fallback_mv(args: &[String], cwd: &Path) -> FallbackOutput {
     if src.is_empty() || dst.is_empty() {
         return utility_error("mv", "empty operand");
     }
-    let (src, src_had_separator) = filesystem_operand(cwd, src);
-    let (mut dst, dst_had_separator) = filesystem_operand(cwd, dst);
-    if src_had_separator && src.symlink_metadata().is_ok_and(|meta| is_link(&meta)) {
-        return utility_error("mv", "source is a link");
+    let (src_inspect, src_had_separator) = filesystem_operand(cwd, src);
+    let (dst_inspect, dst_had_separator) = filesystem_operand(cwd, dst);
+    let src = resolve_script_path(cwd, src);
+    let mut dst = resolve_script_path(cwd, dst);
+    if src_had_separator {
+        match src_inspect.symlink_metadata() {
+            Ok(meta) if !is_link(&meta) && meta.is_dir() => {}
+            _ => return utility_error("mv", "source is not a directory"),
+        }
     }
-    if let Ok(meta) = dst.symlink_metadata() {
+    if dst_had_separator && !dst.is_dir() {
+        return utility_error("mv", "destination is not a directory");
+    }
+    if let Ok(meta) = dst_inspect.symlink_metadata() {
         if is_link(&meta) {
             if dst_had_separator {
                 return utility_error("mv", "destination is a link");
@@ -906,10 +941,17 @@ fn fallback_touch(args: &[String], cwd: &Path) -> FallbackOutput {
         return utility_error("touch", "empty operand");
     }
     for raw in paths {
-        let (p, _) = filesystem_operand(cwd, raw);
+        let (inspect, had_separator) = filesystem_operand(cwd, raw);
+        let p = resolve_script_path(cwd, raw);
         // This is a pathname preflight, not a race-free no-follow open. A concurrent
         // replacement between metadata and open can still change the entry type.
-        let create = match std::fs::symlink_metadata(&p) {
+        let create = match std::fs::symlink_metadata(&inspect) {
+            Err(err) if had_separator && err.kind() == std::io::ErrorKind::NotFound => {
+                return utility_error("touch", "not a directory");
+            }
+            Ok(meta) if had_separator && !meta.is_dir() => {
+                return utility_error("touch", "not a directory");
+            }
             Ok(meta) if !is_link(&meta) && meta.is_file() => false,
             Ok(_) => return utility_error("touch", "not a regular file"),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,

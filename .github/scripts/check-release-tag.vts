@@ -21,12 +21,19 @@ if (versions.size !== 1) { console.error("::error::publishable crate versions di
 const version = publishable[0]!.version;
 if (version.includes("-") || version.includes("+")) { console.error(`::error::release version ${version} must not be prerelease or build metadata`); process.exit(1); }
 if (tag !== `v${version}`) { console.error(`::error::tag ${tag} does not match v${version}`); process.exit(1); }
-const execDirectory = realpathSync(dirname(publishable.find(p => p.name === "neotales-exec")!.manifest_path));
+const memberDirs = new Map(publishable.map(pkg => [pkg.name, realpathSync(dirname(pkg.manifest_path))]));
 for (const dependent of ["neotales-run-script", "neotales-exec-script"]) {
   const pkg = publishable.find(p => p.name === dependent)!;
-  const declarations = pkg.dependencies.filter(d => d.name === "neotales-exec" && d.kind === null);
-  if (!declarations.length || declarations.some(d => d.req !== `=${version}` || !d.path || realpathSync(d.path) !== execDirectory)) {
-    console.error(`::error::${dependent} must declare neotales-exec as =${version} and point to the workspace exec directory in every normal dependency declaration`); process.exit(1);
+  if (!pkg.dependencies.some(d => d.name === "neotales-exec" && d.kind === null)) {
+    console.error(`::error::${dependent} must declare a normal dependency on neotales-exec`); process.exit(1);
+  }
+}
+for (const pkg of publishable) {
+  for (const dep of pkg.dependencies) {
+    if (dep.kind === null && memberDirs.has(dep.name) &&
+        (dep.req !== `=${version}` || !dep.path || realpathSync(dep.path) !== memberDirs.get(dep.name))) {
+      console.error(`::error::${pkg.name} must declare ${dep.name} as =${version} with its workspace path in every normal dependency declaration`); process.exit(1);
+    }
   }
 }
 // Resolve optional normal dependencies as well, without restricting the target platform.

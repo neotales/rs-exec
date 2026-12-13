@@ -58,7 +58,11 @@ to terminate on overflow, or set `fail_on_stdout_limit` and `fail_on_stderr_limi
 Pipeline-wide limits and overflow policies override the stage settings. The monotonic timeout
 starts before launch and includes pipe drain. A synchronous OS spawn or log hook cannot be
 interrupted.
-Timeouts and aborting capture limits enable Unix process groups or Windows job objects.
+Timeouts and aborting limits on potentially captured streams enable Unix process groups or Windows
+job objects for every stage. Limits on merged-away stderr, forwarded non-final stdout, streams
+discarded by `quiet()` or `status()`, final streams inherited by `run()`, and streams left inherited
+by `exec()` do not trigger isolation. For other streams, an explicit `Stdio` still counts: safe Rust
+cannot tell before spawn whether the handle is `Stdio::piped()`.
 Unix descendants that leave the group are outside its control. Cleanup signals remaining stages
 and has a separate grace period. Incomplete cleanup is reported as an error, but
 an already-exited process group does not count as incomplete or mask the output-limit error.

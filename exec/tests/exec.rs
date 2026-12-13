@@ -65,6 +65,16 @@ fn subprocess() {
             drop(file);
         }
         Ok("sleep") => std::thread::sleep(Duration::from_secs(4)),
+        #[cfg(unix)]
+        Ok("pgid") => println!("pgid={}", nix::unistd::getpgrp()),
+        #[cfg(unix)]
+        Ok("check-pgid") => {
+            let expected = std::env::var("NEOTALES_EXEC_TEST_PGID").unwrap();
+            assert_eq!(
+                nix::unistd::getpgrp().as_raw(),
+                expected.parse::<i32>().unwrap()
+            );
+        }
         _ => (),
     }
 }
@@ -365,6 +375,111 @@ fn merged_stderr_shares_stdout_order_and_limit() {
         .unwrap();
     assert!(piped.text().contains("abcd"));
     assert_eq!(piped.stage(0).unwrap().stderr, b"");
+}
+
+#[cfg(unix)]
+fn process_group_probe(mode: &str) -> Command {
+    current_test(mode)
+        .ignore_defaults()
+        .isolate_process_tree(false)
+}
+
+#[cfg(unix)]
+fn reported_process_group(output: &neotales_exec::Output) -> i32 {
+    assert!(output.is_ok());
+    output
+        .text()
+        .lines()
+        .find_map(|line| line.strip_prefix("pgid="))
+        .expect("the subprocess must report its process group")
+        .parse()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_isolation_ignores_discarded_and_inherited_streams() {
+    let probe = || {
+        process_group_probe("check-pgid")
+            .env(
+                "NEOTALES_EXEC_TEST_PGID",
+                nix::unistd::getpgrp().to_string(),
+            )
+            .max_output_bytes(0)
+            .fail_on_output_limit(true)
+    };
+    let explicit_pipes = || probe().stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (mode, success) in [
+        ("exec", probe().exec().unwrap().is_ok()),
+        ("status", explicit_pipes().status().unwrap().success()),
+        ("quiet", explicit_pipes().quiet().unwrap().is_ok()),
+        ("run", explicit_pipes().run().unwrap().is_ok()),
+    ] {
+        assert!(success, "{mode} must stay in the parent's process group");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_isolation_ignores_merged_stderr_and_forwarded_stdout() {
+    let parent = nix::unistd::getpgrp().as_raw();
+    let merged = process_group_probe("pgid")
+        .merge_stderr(true)
+        .max_stderr_bytes(0)
+        .fail_on_stderr_limit(true)
+        .output()
+        .unwrap();
+    assert_eq!(reported_process_group(&merged), parent, "merged stderr");
+
+    let forwarded = process_group_probe("pgid")
+        .max_stdout_bytes(0)
+        .fail_on_stdout_limit(true)
+        .pipe(current_test("copy").ignore_defaults())
+        .output()
+        .unwrap();
+    assert_eq!(
+        reported_process_group(&forwarded),
+        parent,
+        "forwarded stdout"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_isolation_includes_active_streams_and_extends_to_all_stages() {
+    let parent = nix::unistd::getpgrp().as_raw();
+    let aborting_stdout = || {
+        process_group_probe("pgid")
+            .max_stdout_bytes(1024)
+            .fail_on_stdout_limit(true)
+    };
+    let captured = aborting_stdout().output().unwrap();
+    assert_ne!(reported_process_group(&captured), parent);
+
+    let merged = aborting_stdout().merge_stderr(true).exec().unwrap();
+    assert_ne!(reported_process_group(&merged), parent);
+
+    // Even an explicit null handle is conservatively treated as potentially piped.
+    let opaque = process_group_probe("pgid")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .max_stderr_bytes(0)
+        .fail_on_stderr_limit(true)
+        .exec()
+        .unwrap();
+    assert_ne!(reported_process_group(&opaque), parent);
+
+    let downstream_aborts = process_group_probe("pgid")
+        .pipe(
+            current_test("copy")
+                .ignore_defaults()
+                .stdout(Stdio::piped())
+                .max_stdout_bytes(1024)
+                .fail_on_stdout_limit(true),
+        )
+        .exec()
+        .unwrap();
+    assert_ne!(reported_process_group(&downstream_aborts), parent);
 }
 
 #[test]

@@ -363,6 +363,9 @@ impl Command {
 
     /// Convenience helper setting [`OutputLimitPolicy::Abort`] when `fail` is `true` and
     /// [`OutputLimitPolicy::Truncate`] when `fail` is `false`.
+    ///
+    /// An effective aborting limit enables [process-tree isolation](Self::isolate_process_tree)
+    /// only for streams that may be captured. An explicit [`Stdio`] may be a pipe.
     #[must_use]
     pub const fn fail_on_output_limit(self, fail: bool) -> Self {
         self.output_limit_policy(OutputLimitPolicy::from_abort(fail))
@@ -402,6 +405,9 @@ impl Command {
     }
 
     /// Overrides the fallback policy for stdout: `true` aborts on overflow, `false` truncates.
+    ///
+    /// Forwarded stdout does not trigger [isolation](Self::isolate_process_tree).
+    /// An explicit [`Stdio`] on eligible final stdout may be a pipe and does count.
     #[must_use]
     pub fn fail_on_stdout_limit(mut self, enabled: bool) -> Self {
         self.managed_output.stdout.policy = Some(OutputLimitPolicy::from_abort(enabled));
@@ -409,7 +415,9 @@ impl Command {
     }
 
     /// Overrides the fallback policy for stderr: `true` aborts on overflow, `false` truncates.
-    /// Does not apply when stderr is merged into stdout.
+    ///
+    /// Merged-away stderr does not trigger [isolation](Self::isolate_process_tree).
+    /// An explicit [`Stdio`] on eligible unmerged stderr may be a pipe and does count.
     #[must_use]
     pub fn fail_on_stderr_limit(mut self, enabled: bool) -> Self {
         self.managed_output.stderr.policy = Some(OutputLimitPolicy::from_abort(enabled));
@@ -417,10 +425,18 @@ impl Command {
     }
 
     /// Configures whether this command runs inside an isolated process group (Unix) or job object
-    /// (Windows) so cleanup attempts to terminate descendants. Windows jobs do not have
-    /// kill-on-close enabled: `process-wrap` 10.0.2 does not expose it on the synchronous
-    /// wrapper. On Unix, normal leader exit does not terminate descendants, and processes
-    /// that leave the group are not contained.
+    /// (Windows) so cleanup attempts to terminate descendants.
+    ///
+    /// A timeout or an aborting limit on any potentially captured stream enables isolation for
+    /// all stages of managed execution, even if this option is `false`. Aborting limits do not
+    /// count on merged-away stderr, non-final stdout, any stream in [`Self::quiet`] or
+    /// [`Self::status`], final streams in [`Self::run`], or streams left inherited by
+    /// [`Self::exec`]. For streams otherwise eligible for capture, explicit [`Stdio`] counts
+    /// because safe Rust cannot tell before spawn whether it was set to [`Stdio::piped`].
+    ///
+    /// Windows jobs do not have kill-on-close enabled: `process-wrap` 10.0.2 does not expose it
+    /// on the synchronous wrapper. On Unix, normal leader exit does not terminate descendants,
+    /// and processes that leave the group are not contained.
     #[must_use]
     pub const fn isolate_process_tree(mut self, isolate: bool) -> Self {
         self.overrides.isolate(isolate);
@@ -725,6 +741,14 @@ impl Command {
 
     pub(crate) fn take_stdin(&mut self) -> Option<Stdio> {
         self.stdin.take()
+    }
+
+    pub(crate) fn has_explicit_stdout(&self) -> bool {
+        self.stdout.is_some()
+    }
+
+    pub(crate) fn has_explicit_stderr(&self) -> bool {
+        self.stderr.is_some()
     }
 
     pub(crate) fn take_stdout(&mut self) -> Option<Stdio> {

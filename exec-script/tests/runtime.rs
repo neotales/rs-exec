@@ -576,6 +576,46 @@ fn filesystem_fallbacks_do_not_follow_links_with_trailing_separators() {
     }
 }
 
+#[test]
+fn trailing_separators_preserve_directory_requirements() {
+    let dir = Scratch::new();
+    fs::write(dir.0.join("victim"), b"victim").unwrap();
+    fs::write(dir.0.join("src"), b"source").unwrap();
+    fs::write(dir.0.join("dest"), b"destination").unwrap();
+    let runner = dir.runner();
+
+    for command in ["rm victim/", "rm -f victim/", "rm -rf victim/"] {
+        assert_eq!(runner.output(command).unwrap().code, 1, "{command}");
+        assert_eq!(fs::read(dir.0.join("victim")).unwrap(), b"victim");
+    }
+    for command in [
+        "mv -f victim dest/",
+        "mv victim/ dest",
+        "mv victim absent/",
+        "cp victim dest/",
+        "cp victim/ dest",
+        "cp victim absent/",
+        "touch absent/",
+        "touch victim/",
+    ] {
+        assert_eq!(runner.output(command).unwrap().code, 1, "{command}");
+        assert_eq!(fs::read(dir.0.join("victim")).unwrap(), b"victim");
+        assert_eq!(fs::read(dir.0.join("dest")).unwrap(), b"destination");
+        assert!(!dir.0.join("absent").exists());
+    }
+    assert_eq!(runner.output("rm -f missing/").unwrap().code, 0);
+
+    fs::create_dir(dir.0.join("realdir")).unwrap();
+    fs::write(dir.0.join("realdir/keep"), b"keep").unwrap();
+    assert_eq!(runner.output("cp src realdir/").unwrap().code, 0);
+    assert_eq!(fs::read(dir.0.join("realdir/src")).unwrap(), b"source");
+    fs::remove_file(dir.0.join("realdir/src")).unwrap();
+    assert_eq!(runner.output("mv src realdir/").unwrap().code, 0);
+    assert_eq!(fs::read(dir.0.join("realdir/src")).unwrap(), b"source");
+    assert_eq!(runner.output("rm -rf realdir/").unwrap().code, 0);
+    assert!(!dir.0.join("realdir").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn filesystem_fallbacks_reject_link_and_special_destinations_and_strip_special_mode_bits() {

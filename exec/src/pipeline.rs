@@ -15,7 +15,7 @@ use crate::supervisor::{FinishedStage, Supervisor};
 /// overrides to its base. The lowest finite timeout and fallback capture limit, Abort fallback
 /// policy, and tree isolation win across stages. A stage's stream overrides apply only to that
 /// stream and stage. Explicit pipeline options take precedence over all stage settings. A timeout
-/// or an aborting capture limit enables isolation for all stages.
+/// or an aborting limit on a potentially captured stream enables isolation for all stages.
 #[derive(Debug)]
 pub struct Pipeline {
     stages: Vec<Command>,
@@ -264,7 +264,16 @@ impl Pipeline {
                 ]
             })
             .collect();
-        if mode != Mode::Status && captures.iter().flatten().any(|capture| capture.aborts()) {
+        let last_index = self.stages.len() - 1;
+        if self
+            .stages
+            .iter()
+            .zip(&captures)
+            .enumerate()
+            .any(|(index, (stage, &capture))| {
+                stage_can_abort(stage, index == last_index, mode, capture)
+            })
+        {
             config = config.isolate_process_tree(true);
         }
         (config, captures)
@@ -300,6 +309,28 @@ pub(crate) enum Mode {
     Status,
 }
 
+fn merges_stderr(stage: &Command, last: bool, mode: Mode) -> bool {
+    stage.managed_output.merge_stderr
+        && !stage.has_explicit_stdout()
+        && !(mode == Mode::Quiet || (mode == Mode::Inherit && last))
+}
+
+fn stage_can_abort(
+    stage: &Command,
+    last: bool,
+    mode: Mode,
+    [stdout, stderr]: [CaptureConfig; 2],
+) -> bool {
+    if matches!(mode, Mode::Status | Mode::Quiet) || (mode == Mode::Inherit && last) {
+        return false;
+    }
+    let merge = merges_stderr(stage, last, mode);
+    // Explicit Stdio cannot be inspected before spawn and may be piped.
+    let captures_stdout = last && (merge || mode != Mode::Exec || stage.has_explicit_stdout());
+    let captures_stderr = !merge && (mode != Mode::Exec || stage.has_explicit_stderr());
+    (captures_stdout && stdout.aborts()) || (captures_stderr && stderr.aborts())
+}
+
 fn configure(
     stage: &mut Command,
     upstream: Option<Stdio>,
@@ -308,10 +339,8 @@ fn configure(
     mode: Mode,
 ) -> (ProcessCommand, bool) {
     let mut command = stage.process_command();
+    let merge = merges_stderr(stage, last, mode);
     let (stdin, stdout, stderr) = (stage.take_stdin(), stage.take_stdout(), stage.take_stderr());
-    let merge = stage.managed_output.merge_stderr
-        && stdout.is_none()
-        && !(mode == Mode::Quiet || (mode == Mode::Inherit && last));
     let input = |default: fn() -> Stdio| stdin.or(upstream).unwrap_or_else(default);
     let inherited_or_eof: fn() -> Stdio = if first { Stdio::inherit } else { Stdio::null };
     let (stdin, stdout, stderr) = match mode {

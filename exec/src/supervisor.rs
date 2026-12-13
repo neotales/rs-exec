@@ -230,9 +230,8 @@ impl Supervisor {
         merge: bool,
         [stdout_capture, stderr_capture]: [CaptureConfig; 2],
     ) -> Result<Option<Stdio>, Error> {
-        let abort = !self.discard_capture && (stdout_capture.aborts() || stderr_capture.aborts());
-        let isolate =
-            self.config.get_isolate_process_tree() || self.config.get_timeout().is_some() || abort;
+        // The pipeline has already resolved overflow-driven isolation from its stream routing.
+        let isolate = self.config.get_isolate_process_tree() || self.config.get_timeout().is_some();
         let program = || stage.get_program().to_os_string();
         let capture_error = |stream| {
             move |source| Error::Capture {
