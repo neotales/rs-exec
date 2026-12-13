@@ -123,29 +123,37 @@ impl ChildStage {
         }
         // Even a reaped group leader may have descendants holding pipe handles. On Windows
         // terminate the entire job explicitly: the std process-wrap job does not kill on close.
-        if self.status.is_none() || matches!(self.process, ChildProcess::Wrapped(_)) {
-            let result = self.process.child().start_kill();
-            #[cfg(unix)]
-            let result = if self.status.is_none()
-                && matches!(self.process, ChildProcess::Wrapped(_))
-                && result.as_ref().is_err_and(|error| {
-                    error.raw_os_error() == Some(nix::errno::Errno::EPERM as i32)
-                }) {
-                // Darwin can report EPERM for a group with only a zombie leader. Reap it
-                // nonblockingly, then let the group signal distinguish ESRCH from a real denial.
-                self.status = self.process.child().try_wait().ok().flatten();
-                if self.status.is_some() {
-                    self.process.child().start_kill()
-                } else {
-                    result
-                }
-            } else {
-                result
-            };
-            record_signal(result, &mut self.signalled, &mut self.signal_failed);
-        } else {
+        let wrapped = matches!(self.process, ChildProcess::Wrapped(_));
+        if self.status.is_some() && !wrapped {
             self.signalled = true;
+            return;
         }
+        let result = self.process.child().start_kill();
+        #[cfg(target_vendor = "apple")]
+        let result = {
+            let mut result = result;
+            let is_eperm = |result: &io::Result<()>| {
+                result.as_ref().is_err_and(|error| {
+                    error.raw_os_error() == Some(nix::errno::Errno::EPERM as i32)
+                })
+            };
+            if wrapped && is_eperm(&result) {
+                // XNU can return EPERM while a group exists but its members are exiting,
+                // zombies, or not yet signalable. Reaping the leader may help immediately.
+                if self.status.is_none() {
+                    self.status = self.process.child().try_wait().ok().flatten();
+                    if self.status.is_some() {
+                        result = self.process.child().start_kill();
+                    }
+                }
+                if is_eperm(&result) {
+                    // Leave the signal pending so stop retries it within CLEANUP_GRACE.
+                    return;
+                }
+            }
+            result
+        };
+        record_signal(result, &mut self.signalled, &mut self.signal_failed);
     }
 }
 
@@ -319,8 +327,7 @@ impl Supervisor {
         self.armed = false;
         let started = Instant::now();
         // Attempt termination of every stage before joining readers or starting the reap loop.
-        // A denied group signal can require a nonblocking reap before retrying it.
-        // Cancelling readers then closes their pipe ends.
+        // Cancel readers to close their pipe ends, then poll for pending signals and exits.
         for child in &mut self.children {
             child.signal();
         }
@@ -503,6 +510,8 @@ mod tests {
     enum GroupAction {
         Signal(Result<(), Errno>),
         Reap(Option<ExitStatus>),
+        #[cfg(target_vendor = "apple")]
+        DenySignals,
     }
 
     // Inject killpg/wait results to cover cleanup decisions without a kernel race or setuid child.
@@ -523,6 +532,10 @@ mod tests {
         }
 
         fn start_kill(&mut self) -> io::Result<()> {
+            #[cfg(target_vendor = "apple")]
+            if matches!(self.0.as_slice().first(), Some(GroupAction::DenySignals)) {
+                return Err(Errno::EPERM.into());
+            }
             let Some(GroupAction::Signal(result)) = self.0.next() else {
                 panic!("unexpected group signal");
             };
@@ -537,53 +550,120 @@ mod tests {
         }
     }
 
+    fn scripted_group(
+        status: Option<ExitStatus>,
+        actions: impl Into<Vec<GroupAction>>,
+    ) -> ChildStage {
+        ChildStage {
+            process: ChildProcess::Wrapped(Box::new(ScriptedGroup(actions.into().into_iter()))),
+            status,
+            stdout: Reader::default(),
+            stderr: Reader::default(),
+            signalled: false,
+            signal_failed: false,
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
     #[test]
-    fn group_signal_retries_eperm_only_when_it_reaps_the_leader() {
+    fn apple_group_signal_retries_eperm_immediately_after_reaping() {
         use GroupAction::{Reap, Signal};
 
         let exited = Some(ExitStatus::from_raw(0));
-        for (name, mut actions, status, expected_status, failed) in [
-            (
-                "empty group",
-                vec![Reap(exited), Signal(Err(Errno::ESRCH))],
+        for retry in [Ok(()), Err(Errno::ESRCH)] {
+            let mut child = scripted_group(
                 None,
-                exited,
-                false,
-            ),
-            (
-                "signalable group",
-                vec![Reap(exited), Signal(Ok(()))],
-                None,
-                exited,
-                false,
-            ),
-            (
-                "persistent denial",
-                vec![Reap(exited), Signal(Err(Errno::EPERM))],
-                None,
-                exited,
-                true,
-            ),
-            ("live leader", vec![Reap(None)], None, None, true),
-            ("already reaped", vec![], exited, exited, true),
-        ] {
-            actions.insert(0, Signal(Err(Errno::EPERM)));
-            let mut child = ChildStage {
-                process: ChildProcess::Wrapped(Box::new(ScriptedGroup(actions.into_iter()))),
-                status,
-                stdout: Reader::default(),
-                stderr: Reader::default(),
-                signalled: false,
-                signal_failed: false,
-            };
+                [Signal(Err(Errno::EPERM)), Reap(exited), Signal(retry)],
+            );
             child.signal();
-            assert!(child.signalled, "{name}: signal not finalized");
-            assert_eq!(child.signal_failed, failed, "{name}: signal failure");
-            assert_eq!(child.status, expected_status, "{name}: leader status");
-            let group: &dyn std::any::Any = child.process.child();
-            let group = group.downcast_ref::<ScriptedGroup>().unwrap();
-            assert!(group.0.as_slice().is_empty(), "{name}: missed group action");
+            assert!(child.signalled && !child.signal_failed, "{retry:?}");
+            assert_eq!(child.status, exited);
         }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_group_signal_keeps_transient_eperm_pending_for_the_next_poll() {
+        use GroupAction::{Reap, Signal};
+
+        let exited = Some(ExitStatus::from_raw(0));
+        let denied = || Signal(Err(Errno::EPERM));
+        for (name, mut actions, status, expected_status) in [
+            (
+                "leader still exiting",
+                vec![denied(), Reap(None)],
+                None,
+                None,
+            ),
+            (
+                "denial after immediate retry",
+                vec![denied(), Reap(exited), denied()],
+                None,
+                exited,
+            ),
+            ("already reaped", vec![denied()], exited, exited),
+        ] {
+            actions.push(Signal(Ok(())));
+            let mut child = scripted_group(status, actions);
+            child.signal();
+            assert!(
+                !child.signalled && !child.signal_failed,
+                "{name}: signal not pending"
+            );
+            assert_eq!(child.status, expected_status, "{name}: leader status");
+            child.signal();
+            assert!(
+                child.signalled && !child.signal_failed,
+                "{name}: retry did not succeed"
+            );
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_group_signal_retries_during_cleanup_after_the_leader_was_reaped() {
+        use GroupAction::Signal;
+
+        let mut supervisor = Supervisor::new(1, CommandDefaults::new(), Instant::now(), false);
+        let denied = || Signal(Err(Errno::EPERM));
+        let exited = Some(ExitStatus::from_raw(0));
+        // Force stop to try again after its initial attempt and first cleanup poll.
+        supervisor
+            .children
+            .push(scripted_group(exited, [denied(), denied(), Signal(Ok(()))]));
+
+        assert!(supervisor.stop());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_group_signal_times_out_on_persistent_eperm() {
+        let mut supervisor = Supervisor::new(1, CommandDefaults::new(), Instant::now(), false);
+        let exited = Some(ExitStatus::from_raw(0));
+        supervisor
+            .children
+            .push(scripted_group(exited, [GroupAction::DenySignals]));
+
+        let started = Instant::now();
+        assert!(!supervisor.stop());
+        assert!(started.elapsed() >= CLEANUP_GRACE);
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn non_apple_group_signal_treats_eperm_as_final() {
+        use GroupAction::{Reap, Signal};
+
+        let exited = Some(ExitStatus::from_raw(0));
+        let mut child = scripted_group(None, [Signal(Err(Errno::EPERM)), Reap(exited)]);
+        child.signal();
+        assert!(child.signalled && child.signal_failed);
+        assert!(child.status.is_none());
+
+        let mut supervisor = Supervisor::new(1, CommandDefaults::new(), Instant::now(), false);
+        supervisor.children.push(child);
+        assert!(!supervisor.stop());
+        assert_eq!(supervisor.children[0].status, exited);
     }
 
     // Drive the private reap-before-collect ordering without relying on thread scheduling.
