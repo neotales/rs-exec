@@ -1589,6 +1589,15 @@ fn could_not_start(err: &io::Error) -> Option<i32> {
         io::ErrorKind::PermissionDenied => Some(126),
         #[cfg(unix)]
         _ if err.raw_os_error() == Some(nix::errno::Errno::ENOEXEC as i32) => Some(126),
+        #[cfg(target_vendor = "apple")]
+        _ if matches!(
+            err.raw_os_error(),
+            Some(code) if code == nix::errno::Errno::EBADEXEC as i32
+                || code == nix::errno::Errno::EBADARCH as i32
+        ) =>
+        {
+            Some(126)
+        }
         // ERROR_BAD_EXE_FORMAT.
         #[cfg(windows)]
         _ if err.raw_os_error() == Some(193) => Some(126),
@@ -1784,6 +1793,25 @@ fn split_lines(bytes: &[u8]) -> impl Iterator<Item = String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_executable_errors_cannot_start() {
+        #[cfg(unix)]
+        assert_eq!(
+            could_not_start(&io::Error::from_raw_os_error(
+                nix::errno::Errno::ENOEXEC as i32
+            )),
+            Some(126)
+        );
+        #[cfg(target_vendor = "apple")]
+        for error in [nix::errno::Errno::EBADEXEC, nix::errno::Errno::EBADARCH] {
+            assert_eq!(
+                could_not_start(&io::Error::from_raw_os_error(error as i32)),
+                Some(126)
+            );
+        }
+        assert_eq!(could_not_start(&io::Error::other("unrelated")), None);
+    }
 
     // Inject the supervisor error to exercise ordering without relying on an OS kill failure.
     #[test]

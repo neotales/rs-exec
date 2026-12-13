@@ -362,7 +362,12 @@ fn external_path_shadow_and_enoexec_use_the_resolved_file() {
     assert_eq!(result.lines(), ["stdout", "stderr"]);
     assert_eq!(result.stderr, [] as [u8; 0]);
 
-    fs::write(&echo, "not an executable format").unwrap();
+    // Linux returns ENOEXEC; macOS returns EBADEXEC/EBADARCH without posix_spawnp's shell fallback.
+    let header: Vec<u8> = [0xfeed_facf_u32, 0, 0, 2, 1, 1024, 0, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    fs::write(&echo, header).unwrap();
     let result = runner.output("echo 2> error").unwrap();
     assert_eq!(result.code, 126);
     assert!(result.stdout.is_empty() && result.stderr.is_empty());
