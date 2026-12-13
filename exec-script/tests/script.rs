@@ -161,14 +161,13 @@ fn missing_command_reports_127_and_or_branch_runs() {
 
 #[test]
 fn file_redirections_create_append_and_read_stdin() {
-    if which("cat").is_none() {
-        return;
-    }
-
     let dir = unique_temp_dir("vrun-redirect");
     fs::create_dir_all(&dir).expect("create dir");
 
+    // Test the runner's redirections, not the host's echo/cat implementations.
     let output = Runner::new()
+        .env_clear()
+        .fail_fast(true)
         .current_dir(&dir)
         .output(
             r#"
@@ -448,15 +447,11 @@ fn if_elseif_else_supports_comparisons_tests_and_commands() {
 
 #[test]
 fn if_supports_command_conditions_allman_braces_and_brace_words() {
-    if which("grep").is_none() || which("sh").is_none() {
-        return;
-    }
-
     let output = Runner::new()
-        .env("ITEM", "alpha")
+        .env_clear()
         .output(
             r#"
-            if echo "hello world" | grep -q "world"
+            if echo "hello world" | cat > /dev/null
             {
                 echo "cmd-cond-ok"
             }
@@ -465,7 +460,7 @@ fn if_supports_command_conditions_allman_braces_and_brace_words() {
                 echo "cmd-cond-fail"
             }
 
-            if ! sh -c "exit 2" {
+            if ! false {
                 echo "negated-cmd-ok"
             }
 
@@ -758,6 +753,7 @@ fn cd_pwd_and_cwd_builtins_support_relative_parent_dash_and_redirections() {
     let canon_home = home.canonicalize().expect("canon home");
 
     let out = Runner::new()
+        .env_clear()
         .current_dir(&canon_a)
         .env("HOME", home.to_string_lossy().as_ref())
         .output(
@@ -780,17 +776,11 @@ fn cd_pwd_and_cwd_builtins_support_relative_parent_dash_and_redirections() {
         .expect("run");
 
     let redirected = fs::read_to_string(canon_home.join("cwd_out.txt")).expect("read cwd_out.txt");
-    let has_tr = which("tr").is_some();
-    let piped = if has_tr {
-        Some(
-            Runner::new()
-                .current_dir(&canon_root)
-                .output("pwd | tr 'a-z' 'A-Z'")
-                .expect("run piped pwd"),
-        )
-    } else {
-        None
-    };
+    let piped = Runner::new()
+        .env_clear()
+        .current_dir(&canon_root)
+        .output("pwd | cat")
+        .expect("run piped pwd");
 
     let missing_err = Runner::new()
         .current_dir(&canon_root)
@@ -825,13 +815,8 @@ fn cd_pwd_and_cwd_builtins_support_relative_parent_dash_and_redirections() {
     );
     assert_eq!(redirected.trim(), canon_home.to_string_lossy().as_ref());
 
-    if let Some(piped_out) = piped {
-        assert!(piped_out.is_ok());
-        assert_eq!(
-            piped_out.text().trim(),
-            canon_root.to_string_lossy().to_ascii_uppercase()
-        );
-    }
+    assert!(piped.is_ok());
+    assert_eq!(piped.lines(), [canon_root.to_string_lossy()]);
 
     assert!(matches!(missing_err, Error::Io { .. }));
     assert!(matches!(extra_arg_err, Error::Builtin { name, .. } if name == "pwd"));
@@ -852,6 +837,7 @@ fn pushd_and_popd_manage_directory_stack_and_subshells() {
     let canon_sibling = sibling.canonicalize().expect("canon sibling");
 
     let out = Runner::new()
+        .env_clear()
         .current_dir(&canon_root)
         .output(
             r#"

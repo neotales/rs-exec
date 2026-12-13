@@ -53,8 +53,9 @@ transport. The default policy retains a prefix and drains the rest. Choose
 `fail_on_output_limit(true)` to terminate on overflow. The monotonic timeout starts before
 launch and includes pipe drain. A synchronous OS spawn or log hook cannot be interrupted.
 Timeouts and aborting capture limits enable Unix process groups or Windows job objects.
-Unix descendants that leave the group are outside its control. Cleanup signals stages before
-reaping and has a separate grace period; incomplete cleanup is reported as an error.
+Unix descendants that leave the group are outside its control. Cleanup signals remaining stages
+before reaping and has a separate grace period. Incomplete cleanup is reported as an error, but
+an already-exited process group does not count as incomplete or mask the output-limit error.
 Windows jobs currently lack kill-on-close, so host death cannot guarantee descendant termination.
 On Unix, a normal leader exit with closed pipes can leave descendants running; defining stronger
 normal-exit descendant semantics and Windows kill-on-close are tracked for 0.2.0.

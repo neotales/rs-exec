@@ -161,6 +161,35 @@ fn timeout_across_groups_and_pipes_is_shared() {
 }
 
 #[test]
+#[ignore = "child fixture; invoked with file redirections"]
+fn native_append_child() {
+    use std::io::{Read as _, Write as _};
+
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input).unwrap();
+    std::io::stdout().write_all(&input).unwrap();
+}
+
+#[test]
+fn external_append_preserves_existing_file_contents() {
+    let dir = Scratch::new();
+    fs::write(dir.0.join("output"), b"existing prefix\n").unwrap();
+    fs::write(dir.0.join("input"), b"appended by native child\n").unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let result = dir
+        .runner()
+        .fail_fast(true)
+        .env("CHILD", exe.to_str().unwrap())
+        .output(r#""$CHILD" --ignored --exact native_append_child < input >> output"#)
+        .unwrap();
+    assert!(result.is_ok(), "{}", result.error_text());
+    let on_disk = fs::read_to_string(dir.0.join("output")).unwrap();
+    assert!(on_disk.starts_with("existing prefix\n"));
+    // The native test harness also writes to stdout; check the fixture's canary.
+    assert!(on_disk.contains("appended by native child\n"));
+}
+
+#[test]
 #[ignore = "child fixture; stdin must be a controlled open pipe"]
 fn inherited_stdin_child() {
     let runner = Runner::new().env_clear().timeout(Duration::from_millis(25));

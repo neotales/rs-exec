@@ -135,6 +135,12 @@ impl ChildStage {
 fn record_signal(result: io::Result<()>, signalled: &mut bool, failed: &mut bool) {
     match result {
         Ok(()) => *signalled = true,
+        // A reader can report overflow after try_wait has reaped the group leader.
+        // ESRCH means the group is already gone, not that termination failed.
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) => {
+            *signalled = true;
+        }
         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
         Err(_) => {
             *signalled = true;
@@ -471,6 +477,37 @@ mod tests {
             &mut failed,
         );
         assert!(signalled && failed);
+    }
+
+    // Drive the private reap-before-collect ordering without relying on thread scheduling.
+    #[test]
+    fn overflow_survives_reaping_the_process_group() {
+        use std::process::Stdio;
+
+        let stages = [Command::new("/bin/sh")];
+        let config = CommandDefaults::new()
+            .max_output_bytes(2)
+            .fail_on_output_limit(true)
+            .timeout(Duration::from_secs(2));
+        let mut supervisor = Supervisor::new(stages.len(), config, Instant::now(), false);
+        let mut command = ProcessCommand::new(stages[0].get_program());
+        command.args(["-c", "printf abc"]).stdout(Stdio::piped());
+        supervisor.spawn(command, &stages[0], true).unwrap();
+
+        let child = &mut supervisor.children[0];
+        child.status = Some(child.process.child().wait().unwrap());
+        let Err(cause) = supervisor.wait(&stages) else {
+            panic!("expected the reaped child's pipe to report overflow");
+        };
+        assert!(matches!(
+            cause,
+            Error::OutputTooLarge {
+                stream: OutputStream::Stdout,
+                limit: 2,
+                ..
+            }
+        ));
+        assert!(supervisor.stop(), "cleanup must preserve {cause:?}");
     }
 
     // The public process API does not expose a way to inject a pipe syscall failure.
