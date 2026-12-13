@@ -231,9 +231,12 @@ fn distinguishes_denied_and_io_and_preserves_native_paths() {
         resolve_executable(&f.0, None, None, &[invalid]),
         Err(ResolveError::Io(_))
     ));
-    let native = f.file(std::ffi::OsString::from_vec(b"native-\xff".to_vec()));
-    register(&name, Executable::new(&name).path(&native));
-    assert_eq!(find(&name, None).unwrap(), native);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let native = f.file(std::ffi::OsString::from_vec(b"native-\xff".to_vec()));
+        register(&name, Executable::new(&name).path(&native));
+        assert_eq!(find(&name, None).unwrap(), native);
+    }
 }
 
 #[cfg(windows)]

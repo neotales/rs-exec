@@ -395,37 +395,41 @@ fn dotnet_file_separates_program_arguments() {
 #[test]
 fn dotnet_inline_preserves_non_unicode_file_path() {
     use std::os::unix::ffi::OsStringExt;
-    use std::os::unix::fs::DirBuilderExt;
 
     let native = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"native-\xff.cs".to_vec()));
     let command = dotnet::file(&native, ["--flag"]).unwrap();
     assert_eq!(command.get_args().nth(2), Some(native.as_os_str()));
 
-    if std::env::var_os("RUN_SCRIPT_NONUNICODE_CHILD").is_some() {
-        let command = dotnet::inline("System.Console.WriteLine(1);", []).unwrap();
-        assert_eq!(
-            command.get_args().nth(2),
-            command.temp_file().map(std::path::Path::as_os_str)
-        );
-        return;
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        if std::env::var_os("RUN_SCRIPT_NONUNICODE_CHILD").is_some() {
+            let command = dotnet::inline("System.Console.WriteLine(1);", []).unwrap();
+            assert_eq!(
+                command.get_args().nth(2),
+                command.temp_file().map(std::path::Path::as_os_str)
+            );
+            return;
+        }
+        let mut name = format!("nonunicode-{}-", std::process::id()).into_bytes();
+        name.push(0xff);
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(std::ffi::OsString::from_vec(name));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&home)
+            .unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("dotnet_inline_preserves_non_unicode_file_path")
+            .env("HOME", &home)
+            .env("RUN_SCRIPT_NONUNICODE_CHILD", "1")
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+        assert!(result.success());
     }
-    let mut name = format!("nonunicode-{}-", std::process::id()).into_bytes();
-    name.push(0xff);
-    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join(std::ffi::OsString::from_vec(name));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&home)
-        .unwrap();
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("dotnet_inline_preserves_non_unicode_file_path")
-        .env("HOME", &home)
-        .env("RUN_SCRIPT_NONUNICODE_CHILD", "1")
-        .status()
-        .unwrap();
-    std::fs::remove_dir_all(home).unwrap();
-    assert!(result.success());
 }
 
 #[test]

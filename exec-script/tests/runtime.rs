@@ -451,7 +451,11 @@ fn filesystem_fallbacks_reject_link_and_special_destinations_and_strip_special_m
     let dir = Scratch::new();
     let src = dir.0.join("src");
     fs::write(&src, b"source").unwrap();
-    fs::set_permissions(&src, fs::Permissions::from_mode(0o7755)).unwrap();
+    #[cfg(target_os = "macos")]
+    let mode = 0o4755;
+    #[cfg(not(target_os = "macos"))]
+    let mode = 0o7755;
+    fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
     fs::create_dir(dir.0.join("target")).unwrap();
     symlink("target", dir.0.join("dir-link")).unwrap();
     symlink("src", dir.0.join("file-link")).unwrap();
@@ -470,6 +474,7 @@ fn filesystem_fallbacks_reject_link_and_special_destinations_and_strip_special_m
     }
     assert!(!dir.0.join("target/src").exists());
     assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
+    assert_ne!(src.metadata().unwrap().permissions().mode() & 0o7000, 0);
     assert_eq!(runner.output("cp src copy").unwrap().code, 0);
     assert_eq!(
         dir.0.join("copy").metadata().unwrap().permissions().mode() & 0o7777,
