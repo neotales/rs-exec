@@ -1,10 +1,10 @@
 //! Pipelines: several processes with each stage's stdout wired to the next stage's stdin.
 
-use std::process::{ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
+use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::command::Command;
-use crate::defaults::{CommandDefaults, ExecutionOverrides, OutputLimitPolicy};
+use crate::defaults::{CaptureConfig, CommandDefaults, ExecutionOverrides, OutputLimitPolicy};
 use crate::error::Error;
 use crate::output::{EarlierStage, Output};
 use crate::supervisor::{FinishedStage, Supervisor};
@@ -12,9 +12,10 @@ use crate::supervisor::{FinishedStage, Supervisor};
 /// Several commands run concurrently, with a pipe between adjacent stages by default.
 ///
 /// The supervisor snapshots the defaults before running any hook. Each stage applies its own
-/// overrides to its base. The lowest finite timeout and capture limit, Abort, and tree isolation
-/// win across stages, unless overridden on the pipeline itself. A timeout or an active Abort
-/// limit still enables isolation.
+/// overrides to its base. The lowest finite timeout and fallback capture limit, Abort fallback
+/// policy, and tree isolation win across stages. A stage's stream overrides apply only to that
+/// stream and stage. Explicit pipeline options take precedence over all stage settings. A timeout
+/// or an aborting capture limit enables isolation for all stages.
 #[derive(Debug)]
 pub struct Pipeline {
     stages: Vec<Command>,
@@ -70,11 +71,7 @@ impl Pipeline {
     /// [`OutputLimitPolicy::Truncate`] otherwise.
     #[must_use]
     pub const fn fail_on_output_limit(self, fail: bool) -> Self {
-        self.output_limit_policy(if fail {
-            OutputLimitPolicy::Abort
-        } else {
-            OutputLimitPolicy::Truncate
-        })
+        self.output_limit_policy(OutputLimitPolicy::from_abort(fail))
     }
 
     /// Uses separate process groups (Unix) or job objects (Windows) for each stage.
@@ -121,7 +118,8 @@ impl Pipeline {
 
     /// Runs the pipeline, capturing each stage's stderr and the last stage's stdout by default.
     ///
-    /// Explicit stdio settings take precedence. Unconnected stdin defaults to EOF. Use
+    /// Explicit stdio settings take precedence unless merging with [`Command::merge_stderr`].
+    /// Unconnected stdin defaults to EOF. Use
     /// [`Output::stages`] to inspect each stage. An earlier stage that ends on a Unix signal has
     /// code `128` plus the signal number. Only the final stage determines [`Output::is_ok`].
     ///
@@ -160,14 +158,7 @@ impl Pipeline {
     pub(crate) fn execute(mut self, mode: Mode) -> Result<Output, Error> {
         let started = Instant::now();
         let started_at = SystemTime::now();
-        let base = self.overrides.base(crate::defaults());
-        let reduced = self
-            .stages
-            .iter()
-            .map(|stage| stage.resolve(base))
-            .reduce(CommandDefaults::reduce)
-            .expect("pipeline always has a stage");
-        let config = self.overrides.apply(reduced);
+        let (config, captures) = self.execution_config(mode);
         for stage in &self.stages {
             stage.validate()?;
         }
@@ -175,7 +166,7 @@ impl Pipeline {
         let mut supervisor =
             Supervisor::new(self.stages.len(), config, started, mode == Mode::Status);
         let result = self
-            .spawn_stages(&mut supervisor, mode)
+            .spawn_stages(&mut supervisor, mode, captures)
             .and_then(|()| supervisor.wait(&self.stages));
         let finished = match result {
             Ok(finished) => finished,
@@ -254,17 +245,47 @@ impl Pipeline {
         })
     }
 
-    fn spawn_stages(&mut self, supervisor: &mut Supervisor, mode: Mode) -> Result<(), Error> {
+    fn execution_config(&self, mode: Mode) -> (CommandDefaults, Vec<[CaptureConfig; 2]>) {
+        let base = self.overrides.base(crate::defaults());
+        let reduced = self
+            .stages
+            .iter()
+            .map(|stage| stage.resolve(base))
+            .reduce(CommandDefaults::reduce)
+            .expect("pipeline always has a stage");
+        let mut config = self.overrides.apply(reduced);
+        let captures: Vec<_> = self
+            .stages
+            .iter()
+            .map(|stage| {
+                [
+                    self.overrides.capture(reduced, stage.managed_output.stdout),
+                    self.overrides.capture(reduced, stage.managed_output.stderr),
+                ]
+            })
+            .collect();
+        if mode != Mode::Status && captures.iter().flatten().any(|capture| capture.aborts()) {
+            config = config.isolate_process_tree(true);
+        }
+        (config, captures)
+    }
+
+    fn spawn_stages(
+        &mut self,
+        supervisor: &mut Supervisor,
+        mode: Mode,
+        captures: Vec<[CaptureConfig; 2]>,
+    ) -> Result<(), Error> {
         let last_index = self.stages.len() - 1;
         let mut pipe = None;
-        for index in 0..=last_index {
+        for (index, capture) in captures.into_iter().enumerate() {
             supervisor.check(&self.stages, index)?;
             self.stages[index].fire_hooks();
             supervisor.check(&self.stages, index)?;
             let stage = &mut self.stages[index];
             let last = index == last_index;
-            let command = configure(stage, pipe.take(), index == 0, last, mode);
-            pipe = supervisor.spawn(command, stage, last)?;
+            let (command, merge) = configure(stage, pipe.take(), index == 0, last, mode);
+            pipe = supervisor.spawn(command, stage, last, merge, capture)?;
         }
         Ok(())
     }
@@ -281,18 +302,17 @@ pub(crate) enum Mode {
 
 fn configure(
     stage: &mut Command,
-    upstream: Option<ChildStdout>,
+    upstream: Option<Stdio>,
     first: bool,
     last: bool,
     mode: Mode,
-) -> ProcessCommand {
+) -> (ProcessCommand, bool) {
     let mut command = stage.process_command();
     let (stdin, stdout, stderr) = (stage.take_stdin(), stage.take_stdout(), stage.take_stderr());
-    let input = |default: fn() -> Stdio| {
-        stdin
-            .or_else(|| upstream.map(Stdio::from))
-            .unwrap_or_else(default)
-    };
+    let merge = stage.managed_output.merge_stderr
+        && stdout.is_none()
+        && !(mode == Mode::Quiet || (mode == Mode::Inherit && last));
+    let input = |default: fn() -> Stdio| stdin.or(upstream).unwrap_or_else(default);
     let inherited_or_eof: fn() -> Stdio = if first { Stdio::inherit } else { Stdio::null };
     let (stdin, stdout, stderr) = match mode {
         Mode::Quiet => (Stdio::null(), Stdio::null(), Stdio::null()),
@@ -316,8 +336,11 @@ fn configure(
             )
         }
     };
-    command.stdin(stdin).stdout(stdout).stderr(stderr);
-    command
+    command.stdin(stdin);
+    if !merge {
+        command.stdout(stdout).stderr(stderr);
+    }
+    (command, merge)
 }
 
 fn exit_code(status: ExitStatus) -> i32 {

@@ -1,6 +1,6 @@
 # neotales-exec-script
 
-Parses and runs portable `.vrun` command scripts without starting a system shell.
+Parses and runs portable `.vrun` command scripts without a shell interpreter for `.vrun` source.
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-exec)
 
@@ -17,7 +17,7 @@ cargo add neotales-exec-script
 ## What you can do
 
 **▶️ Run a script and inspect its status and output.** The runner owns the script's cwd and environment;
-commands execute as processes, not through a platform shell.
+external commands are launched directly, subject to the operating system's executable handling.
 
 ```rust
 use neotales_exec_script::Runner;
@@ -69,6 +69,10 @@ from the process-wide `neotales-exec` logger is opt-in via `Runner::inherit_exec
 **Use portable fallback utilities when a command is absent.** An installed executable on the
 effective `PATH` takes precedence. Fallbacks include `echo`, `print`, `printf`, `cat`, `which`,
 `mkdir`, `sleep`, `rm`, `cp`, `mv`, and `touch`, with documented common option subsets.
+Unrecognized executable formats return status `126` on Linux and Windows. On macOS, Darwin's
+`posix_spawnp`/`execvp` can retry via `/bin/sh` when an executable without a Mach-O header or `#!`
+shebang gets `ENOEXEC`. Malformed or incompatible Mach-O binaries rejected with `EBADEXEC` or
+`EBADARCH` return `126`.
 
 ## Licence
 

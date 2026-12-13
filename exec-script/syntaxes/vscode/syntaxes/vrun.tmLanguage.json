@@ -219,7 +219,7 @@
         },
         {
           "name": "keyword.operator.redirect.vrun",
-          "match": "2>&1|2>>|2>|&>>|&>|<<<|<<|>>|>|<"
+          "match": "2>&1|1>&2|2>>|2>|&>>|&>|<<<|<<|>>|>|<"
         },
         {
           "name": "punctuation.section.group.vrun",

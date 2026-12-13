@@ -4,18 +4,23 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-/// How a captured stream behaves when it exceeds `max_output_bytes`.
+/// How a captured stream behaves when it exceeds its configured byte limit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum OutputLimitPolicy {
-    /// Retain up to `max_output_bytes` per stream and drain/discard excess bytes until exit,
+    /// Retain up to the stream's limit and drain/discard excess bytes until exit,
     /// recording `stdout_truncated` / `stderr_truncated`.
     #[default]
     Truncate,
     /// Terminate the process (or isolated process tree) and return
-    /// [`Error::OutputTooLarge`](crate::Error::OutputTooLarge) as soon as a stream exceeds
-    /// `max_output_bytes`.
+    /// [`Error::OutputTooLarge`](crate::Error::OutputTooLarge) as soon as a stream exceeds its limit.
     Abort,
+}
+
+impl OutputLimitPolicy {
+    pub(crate) const fn from_abort(enabled: bool) -> Self {
+        if enabled { Self::Abort } else { Self::Truncate }
+    }
 }
 
 /// Application-wide default settings applied when executing commands or pipelines.
@@ -77,11 +82,7 @@ impl CommandDefaults {
     /// [`OutputLimitPolicy::Truncate`] when `fail` is `false`.
     #[must_use]
     pub const fn fail_on_output_limit(mut self, fail: bool) -> Self {
-        self.output_limit_policy = if fail {
-            OutputLimitPolicy::Abort
-        } else {
-            OutputLimitPolicy::Truncate
-        };
+        self.output_limit_policy = OutputLimitPolicy::from_abort(fail);
         self
     }
 
@@ -176,6 +177,24 @@ impl<T: Copy> Override<T> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CaptureOverrides {
+    pub(crate) limit: Option<usize>,
+    pub(crate) policy: Option<OutputLimitPolicy>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CaptureConfig {
+    pub(crate) limit: Option<usize>,
+    pub(crate) policy: OutputLimitPolicy,
+}
+
+impl CaptureConfig {
+    pub(crate) fn aborts(self) -> bool {
+        self.limit.is_some() && self.policy == OutputLimitPolicy::Abort
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ExecutionOverrides {
     max_output_bytes: Override<usize>,
     output_limit_policy: Option<OutputLimitPolicy>,
@@ -232,6 +251,24 @@ impl ExecutionOverrides {
                 .isolate_process_tree
                 .unwrap_or(base.isolate_process_tree),
             timeout: self.timeout.resolve(base.timeout),
+        }
+    }
+
+    pub(crate) fn capture(
+        self,
+        fallback: CommandDefaults,
+        stream: CaptureOverrides,
+    ) -> CaptureConfig {
+        // The shared pipeline fallback has already been reduced from the stages.
+        // A pipeline's explicit settings also take precedence over stream overrides.
+        CaptureConfig {
+            limit: self
+                .max_output_bytes
+                .resolve(stream.limit.or(fallback.max_output_bytes)),
+            policy: self
+                .output_limit_policy
+                .or(stream.policy)
+                .unwrap_or(fallback.output_limit_policy),
         }
     }
 }

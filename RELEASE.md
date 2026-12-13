@@ -29,8 +29,9 @@ git push origin v0.1.0
 
 ## Tagged publish
 
-The release workflow checks the tag against all three versions, both exact sibling workspace
-paths, and the locked normal dependency graph for prereleases. A mismatch, unresolved graph,
+The release workflow checks the tag against all three versions, checks the exact version and
+workspace path of every normal sibling declaration, and rejects prereleases in the locked normal
+dependency graph across all targets and features. A mismatch, unresolved graph,
 or prerelease dependency blocks publication; correct the manifests or lockfile and follow the
 tag recovery rules below. The `check` job verifies all three packages and the unpacked core doctests.
 The tagged `security` job must pass `cargo audit --file Cargo.lock` and `cargo deny --locked check`

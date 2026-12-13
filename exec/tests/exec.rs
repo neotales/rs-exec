@@ -33,17 +33,36 @@ fn subprocess() {
                 std::io::stderr().write_all(&chunk).unwrap();
             }
         }
-        Ok("tree" | "overflow-tree") => {
+        Ok("tree" | "overflow-tree" | "locked-tree") => {
+            let mode = std::env::var("NEOTALES_EXEC_TEST_MODE").unwrap();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "subprocess", "--nocapture"])
-                .env("NEOTALES_EXEC_TEST_MODE", "sleep")
+                .env(
+                    "NEOTALES_EXEC_TEST_MODE",
+                    if mode == "locked-tree" {
+                        "locked-sleep"
+                    } else {
+                        "sleep"
+                    },
+                )
                 .spawn()
                 .unwrap();
-            if std::env::var("NEOTALES_EXEC_TEST_MODE").as_deref() == Ok("overflow-tree") {
+            if mode == "overflow-tree" {
                 std::io::stdout().write_all(&[b'x'; 4096]).unwrap();
             }
             // The child keeps the inherited pipe open after this process exits.
             drop(child);
+        }
+        Ok("locked-sleep") => {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(std::env::var_os("NEOTALES_EXEC_TEST_LOCK").unwrap())
+                .unwrap();
+            file.lock().unwrap();
+            file.write_all(b"ready").unwrap();
+            std::thread::sleep(Duration::from_secs(4));
+            drop(file);
         }
         Ok("sleep") => std::thread::sleep(Duration::from_secs(4)),
         _ => (),
@@ -305,6 +324,130 @@ fn capture_limit_counts_exact_bytes_and_drains_the_remainder() {
     let over = write("abcd").max_output_bytes(3).output().unwrap();
     assert_eq!(over.stdout, b"abc");
     assert!(over.last_stage().stdout_truncated);
+}
+
+#[test]
+fn merged_stderr_shares_stdout_order_and_limit() {
+    let command = || {
+        shell(
+            "printf a; printf b >&2; printf c; printf d >&2",
+            "<nul set /p \"=a\"& <nul set /p \"=b\" 1>&2& <nul set /p \"=c\"& <nul set /p \"=d\" 1>&2& exit /b 0",
+        )
+        .merge_stderr(true)
+        .max_stderr_bytes(0)
+        .fail_on_stderr_limit(true)
+    };
+    let exact = command().max_stdout_bytes(4).output().unwrap();
+    assert_eq!(exact.stdout, b"abcd");
+    assert_eq!(exact.stderr, b"");
+    assert!(!exact.stdout_truncated && !exact.stderr_truncated);
+    let over = command().max_stdout_bytes(3).exec().unwrap();
+    assert_eq!(over.stdout, b"abc");
+    assert!(over.stdout_truncated && !over.stderr_truncated);
+    let err = command()
+        .max_stdout_bytes(3)
+        .fail_on_stdout_limit(true)
+        .output()
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::OutputTooLarge {
+            stream: OutputStream::Stdout,
+            limit: 3,
+            ..
+        }
+    ));
+    let piped = command()
+        .max_stdout_bytes(0)
+        .fail_on_stdout_limit(true)
+        .pipe(current_test("copy"))
+        .output()
+        .unwrap();
+    assert!(piped.text().contains("abcd"));
+    assert_eq!(piped.stage(0).unwrap().stderr, b"");
+}
+
+#[test]
+fn stream_limits_and_policies_override_the_fallback_independently() {
+    let command = || {
+        shell(
+            "printf abc; printf def >&2",
+            "<nul set /p \"=abc\"& <nul set /p \"=def\" 1>&2& exit /b 0",
+        )
+    };
+    let out = command()
+        .max_stdout_bytes(2)
+        .fail_on_stdout_limit(false)
+        .max_output_bytes(3)
+        .fail_on_output_limit(true)
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"ab");
+    assert_eq!(out.stderr, b"def");
+    assert!(out.stdout_truncated && !out.stderr_truncated);
+
+    let err = command()
+        .max_stderr_bytes(1)
+        .fail_on_stderr_limit(true)
+        .output()
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::OutputTooLarge {
+            stream: OutputStream::Stderr,
+            limit: 1,
+            ..
+        }
+    ));
+    let out = write("input")
+        .pipe(command().max_stdout_bytes(0).fail_on_stdout_limit(true))
+        .max_output_bytes(2)
+        .fail_on_output_limit(false)
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"ab");
+    assert_eq!(out.stderr, b"de");
+    assert!(out.stdout_truncated && out.stderr_truncated);
+}
+
+#[test]
+fn merged_pipe_timeout_terminates_a_descendant_after_leader_exit() {
+    let path =
+        std::env::temp_dir().join(format!("neotales-exec-merged-lock-{}", std::process::id()));
+    let mut lock = fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let start = Instant::now();
+    let result = current_test("locked-tree")
+        .env("NEOTALES_EXEC_TEST_LOCK", &path)
+        .merge_stderr(true)
+        .timeout(Duration::from_millis(500))
+        .output();
+    let elapsed = start.elapsed();
+    // The descendant takes the lock before sleeping; kernel release proves it stopped
+    // rather than merely losing its capture pipe. Allow for asynchronous termination.
+    let until = Instant::now() + Duration::from_secs(1);
+    let locked = loop {
+        match lock.try_lock() {
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => break result,
+        }
+    };
+    let mut ready = String::new();
+    if locked.is_ok() {
+        lock.read_to_string(&mut ready).unwrap();
+    }
+    drop(lock);
+    fs::remove_file(path).unwrap();
+    locked.unwrap();
+    assert_eq!(ready, "ready", "the descendant never acquired the lock");
+    assert!(matches!(result, Err(Error::TimedOut { .. })), "{result:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 }
 
 #[test]

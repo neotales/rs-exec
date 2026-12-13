@@ -26,7 +26,7 @@ syn region vrunSingleString start="'" end="'"
 syn region vrunDoubleString start='"' end='"' contains=vrunVariable,vrunEscape,vrunLineCont,vrunCommandSubst,vrunArithmetic
 syn region vrunCommandSubst start="\$(\%((\)\@!" end=")" contains=ALLBUT,vrunSingleString
 syn region vrunArithmetic start="\$((" end="))" contains=vrunVariable
-syn match vrunRedirect "2>&1\|&>>\|&>\|<<<"
+syn match vrunRedirect "2>&1\|1>&2\|&>>\|&>\|<<<"
 " The transparent region owns the delimiter; a contained region colours only the body.
 syn cluster vrunHereDocHeader contains=vrunComment,vrunLineCont,vrunBuiltin,vrunFallback,vrunConditional,vrunControl,vrunBoolean,vrunTest,vrunOperator,vrunAssignment,vrunVariable,vrunSingleString,vrunDoubleString,vrunCommandSubst,vrunArithmetic,vrunRedirect
 syn region vrunHereDocOuter transparent keepend matchgroup=vrunRedirect start="\%(<\)\@<!<<[ \t]*\z([A-Za-z_][A-Za-z0-9_]*\)\>" end="^\z1$" contains=@vrunHereDocHeader,vrunHereDoc

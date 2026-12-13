@@ -10,7 +10,7 @@ use std::process::{Child, Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::defaults::{CommandDefaults, ExecutionOverrides, OutputLimitPolicy};
+use crate::defaults::{CaptureOverrides, CommandDefaults, ExecutionOverrides, OutputLimitPolicy};
 use crate::error::Error;
 use crate::log::{
     CommandView, Hook, LoggerHandle, LoggerList, add_instance_logger, global_hooks,
@@ -118,6 +118,7 @@ pub struct Command {
     stdin: Option<Stdio>,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
+    pub(crate) managed_output: ManagedOutput,
     overrides: ExecutionOverrides,
     loggers: Option<LoggerList>,
     logging_disabled: bool,
@@ -129,6 +130,13 @@ pub struct Command {
     raw_arg_indices: Vec<usize>,
 }
 
+#[derive(Default)]
+pub(crate) struct ManagedOutput {
+    pub(crate) merge_stderr: bool,
+    pub(crate) stdout: CaptureOverrides,
+    pub(crate) stderr: CaptureOverrides,
+}
+
 impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -137,6 +145,7 @@ impl std::fmt::Debug for Command {
             .field("environment_changes", &self.environment.len())
             .field("env_cleared", &self.env_cleared)
             .field("has_working_directory", &self.working_directory.is_some())
+            .field("merge_stderr", &self.managed_output.merge_stderr)
             .field("overrides", &self.overrides)
             .field("logging_disabled", &self.logging_disabled)
             .field("has_temporary_file", &self.temp_file().is_some())
@@ -164,6 +173,7 @@ impl Command {
             stdin: None,
             stdout: None,
             stderr: None,
+            managed_output: ManagedOutput::default(),
             overrides: ExecutionOverrides::default(),
             loggers: None,
             logging_disabled: false,
@@ -325,7 +335,7 @@ impl Command {
         self
     }
 
-    /// Limits the number of captured bytes retained per stream (`stdout` or `stderr`).
+    /// Sets the fallback limit for bytes retained per captured stream (`stdout` or `stderr`).
     ///
     /// By default excess bytes continue to be drained and discarded so child processes cannot
     /// deadlock on full pipes; see [`Command::output_limit_policy`] and
@@ -336,15 +346,15 @@ impl Command {
         self
     }
 
-    /// Removes any captured-byte limit for this command, overriding any global default from
-    /// [`crate::set_defaults`].
+    /// Removes the fallback captured-byte limit for this command, overriding any global default
+    /// from [`crate::set_defaults`]. Explicit stream limits still apply.
     #[must_use]
     pub const fn no_output_limit(mut self) -> Self {
         self.overrides.limit(None);
         self
     }
 
-    /// Controls whether exceeding `max_output_bytes` truncates output or aborts the process.
+    /// Sets the fallback policy for captured streams without an explicit stream policy.
     #[must_use]
     pub const fn output_limit_policy(mut self, policy: OutputLimitPolicy) -> Self {
         self.overrides.policy(policy);
@@ -355,11 +365,55 @@ impl Command {
     /// [`OutputLimitPolicy::Truncate`] when `fail` is `false`.
     #[must_use]
     pub const fn fail_on_output_limit(self, fail: bool) -> Self {
-        self.output_limit_policy(if fail {
-            OutputLimitPolicy::Abort
-        } else {
-            OutputLimitPolicy::Truncate
-        })
+        self.output_limit_policy(OutputLimitPolicy::from_abort(fail))
+    }
+
+    /// Sends stdout and stderr to one managed stdout pipe when enabled.
+    ///
+    /// The bytes share stdout's capture limit, or are forwarded together to the next pipeline
+    /// stage. This replaces any stderr setting when using managed stdout. An explicit
+    /// [`Self::stdout`] setting (even `Stdio::piped()`) keeps control of stdout and disables
+    /// merging; leave stdout unset to request the shared pipe.
+    ///
+    /// Applies to managed execution ([`Self::output`], [`Self::exec`], [`Self::status`],
+    /// [`Self::run`], [`Self::quiet`], and [`Pipeline`]). `exec` and `status` use the shared pipe
+    /// instead of inheriting stdout when merging; `status` discards the drained bytes. `run` still
+    /// inherits final output and `quiet` still discards it. Raw [`Self::spawn`] ignores this flag.
+    #[must_use]
+    pub fn merge_stderr(mut self, enabled: bool) -> Self {
+        self.managed_output.merge_stderr = enabled;
+        self
+    }
+
+    /// Sets the retained stdout byte limit (including merged stderr), overriding the fallback.
+    /// A limit of zero retains no bytes. Does not limit pipeline transport.
+    #[must_use]
+    pub fn max_stdout_bytes(mut self, limit: usize) -> Self {
+        self.managed_output.stdout.limit = Some(limit);
+        self
+    }
+
+    /// Sets the retained stderr byte limit, overriding the fallback. A limit of zero retains no
+    /// bytes. Does not apply when stderr is merged into stdout.
+    #[must_use]
+    pub fn max_stderr_bytes(mut self, limit: usize) -> Self {
+        self.managed_output.stderr.limit = Some(limit);
+        self
+    }
+
+    /// Overrides the fallback policy for stdout: `true` aborts on overflow, `false` truncates.
+    #[must_use]
+    pub fn fail_on_stdout_limit(mut self, enabled: bool) -> Self {
+        self.managed_output.stdout.policy = Some(OutputLimitPolicy::from_abort(enabled));
+        self
+    }
+
+    /// Overrides the fallback policy for stderr: `true` aborts on overflow, `false` truncates.
+    /// Does not apply when stderr is merged into stdout.
+    #[must_use]
+    pub fn fail_on_stderr_limit(mut self, enabled: bool) -> Self {
+        self.managed_output.stderr.policy = Some(OutputLimitPolicy::from_abort(enabled));
+        self
     }
 
     /// Configures whether this command runs inside an isolated process group (Unix) or job object

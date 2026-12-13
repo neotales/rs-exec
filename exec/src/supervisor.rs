@@ -1,7 +1,7 @@
 //! Owns all live children and reader threads, including on unwind during startup.
 
 use std::io::{self, Read};
-use std::process::{Child, ChildStdout, Command as ProcessCommand, ExitStatus};
+use std::process::{Child, Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use process_wrap::std::{ChildWrapper, CommandWrap};
 
 use crate::command::Command;
-use crate::defaults::{CommandDefaults, OutputLimitPolicy};
+use crate::defaults::{CaptureConfig, CommandDefaults, OutputLimitPolicy};
 use crate::error::{Error, OutputStream};
 
 const RESOLUTION: Duration = Duration::from_millis(2);
@@ -224,16 +224,33 @@ impl Supervisor {
 
     pub(crate) fn spawn(
         &mut self,
-        command: ProcessCommand,
+        mut command: ProcessCommand,
         stage: &Command,
         last: bool,
-    ) -> Result<Option<ChildStdout>, Error> {
-        let policy = self.config.get_output_limit_policy();
-        let limit = self.config.get_max_output_bytes();
-        let abort = !self.discard_capture && limit.is_some() && policy == OutputLimitPolicy::Abort;
+        merge: bool,
+        [stdout_capture, stderr_capture]: [CaptureConfig; 2],
+    ) -> Result<Option<Stdio>, Error> {
+        let abort = !self.discard_capture && (stdout_capture.aborts() || stderr_capture.aborts());
         let isolate =
             self.config.get_isolate_process_tree() || self.config.get_timeout().is_some() || abort;
         let program = || stage.get_program().to_os_string();
+        let capture_error = |stream| {
+            move |source| Error::Capture {
+                program: program(),
+                stream,
+                source,
+            }
+        };
+        let merged = if merge {
+            let map_error = capture_error(OutputStream::Stdout);
+            let (reader, writer) = io::pipe().map_err(map_error)?;
+            command
+                .stdout(writer.try_clone().map_err(map_error)?)
+                .stderr(writer);
+            Some(reader)
+        } else {
+            None
+        };
         let process = ChildProcess::spawn(command, isolate).map_err(|source| Error::Spawn {
             program: program(),
             source,
@@ -252,28 +269,27 @@ impl Supervisor {
         drop(child.stdin().take());
         let stdout = child.stdout().take();
         let stderr = child.stderr().take();
-        let config = ReadConfig {
-            limit,
-            policy,
+        let read_config = |capture: CaptureConfig| ReadConfig {
+            limit: capture.limit,
+            policy: capture.policy,
             discard: self.discard_capture,
-        };
-        let capture_error = |stream| {
-            move |source| Error::Capture {
-                program: program(),
-                stream,
-                source,
-            }
         };
         if let Some(stderr) = stderr {
             child_stage.stderr.worker = Some(
-                spawn_reader(stderr, config, &self.cancelled)
+                spawn_reader(stderr, read_config(stderr_capture), &self.cancelled)
                     .map_err(capture_error(OutputStream::Stderr))?,
             );
         }
         if !last {
-            return Ok(stdout);
+            return Ok(merged.map(Stdio::from).or_else(|| stdout.map(Stdio::from)));
         }
-        if let Some(stdout) = stdout {
+        let config = read_config(stdout_capture);
+        if let Some(reader) = merged {
+            child_stage.stdout.worker = Some(
+                spawn_reader(reader, config, &self.cancelled)
+                    .map_err(capture_error(OutputStream::Stdout))?,
+            );
+        } else if let Some(stdout) = stdout {
             child_stage.stdout.worker = Some(
                 spawn_reader(stdout, config, &self.cancelled)
                     .map_err(capture_error(OutputStream::Stdout))?,
@@ -679,7 +695,13 @@ mod tests {
         let mut supervisor = Supervisor::new(stages.len(), config, Instant::now(), false);
         let mut command = ProcessCommand::new(stages[0].get_program());
         command.args(["-c", "printf abc"]).stdout(Stdio::piped());
-        supervisor.spawn(command, &stages[0], true).unwrap();
+        let capture = CaptureConfig {
+            limit: config.get_max_output_bytes(),
+            policy: config.get_output_limit_policy(),
+        };
+        supervisor
+            .spawn(command, &stages[0], true, false, [capture; 2])
+            .unwrap();
 
         let child = &mut supervisor.children[0];
         child.status = Some(child.process.child().wait().unwrap());

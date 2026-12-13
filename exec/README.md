@@ -42,6 +42,9 @@ fn main() -> Result<(), neotales_exec::Error> {
 final stdout and stderr to inherit, and `quiet()` discards all three. `status()` reports the native
 exit status and drains explicit output pipes without retaining their bytes. Only `spawn()` is raw:
 the caller must close or drain its pipes and wait for or terminate the child.
+Use `merge_stderr(true)` with stdout left unset to capture both descriptors in one stdout
+pipe or forward them together to the next pipeline stage. The shared pipe preserves the order
+of writes and uses stdout's limit; raw `spawn()` ignores merging.
 
 **Pipe commands and inspect each stage.** `.pipe(next)` connects adjacent stages by default.
 `Output::stages()` borrows each stage in order, including the last stage's top-level buffers.
@@ -49,9 +52,12 @@ Only the last stage determines success. An earlier Unix signal appears as `128 +
 `Command::parse` and `pipe_parse` split quoted arguments, without expansion or shell evaluation.
 
 **Set a capture limit or timeout.** `max_output_bytes` limits each captured stream, not pipeline
-transport. The default policy retains a prefix and drains the rest. Choose
-`fail_on_output_limit(true)` to terminate on overflow. The monotonic timeout starts before
-launch and includes pipe drain. A synchronous OS spawn or log hook cannot be interrupted.
+transport. Use `max_stdout_bytes` or `max_stderr_bytes` to override the fallback for one stream.
+The default policy retains a prefix and drains the rest. Choose `fail_on_output_limit(true)`
+to terminate on overflow, or set `fail_on_stdout_limit` and `fail_on_stderr_limit` independently.
+Pipeline-wide limits and overflow policies override the stage settings. The monotonic timeout
+starts before launch and includes pipe drain. A synchronous OS spawn or log hook cannot be
+interrupted.
 Timeouts and aborting capture limits enable Unix process groups or Windows job objects.
 Unix descendants that leave the group are outside its control. Cleanup signals remaining stages
 and has a separate grace period. Incomplete cleanup is reported as an error, but

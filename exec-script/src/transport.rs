@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use neotales_exec::OutputStream;
+
 use crate::Error;
 
 pub(crate) const INTERMEDIATE_LIMIT: usize = 16 * 1024 * 1024;
@@ -295,7 +297,7 @@ struct DeadlineReader<'a> {
 
 impl io::Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        read_pipe(&mut self.reader, buf, self.limits, None).map_err(|err| match err {
+        read_pipe(&mut self.reader, buf, self.limits).map_err(|err| match err {
             Error::Io { source, .. } => source,
             Error::Timeout => io::ErrorKind::TimedOut.into(),
             _ => io::Error::other("pipe read failed"),
@@ -303,21 +305,12 @@ impl io::Read for DeadlineReader<'_> {
     }
 }
 
-fn read_pipe(
-    reader: &mut PipeReader,
-    buf: &mut [u8],
-    limits: &Limits,
-    stop: Option<&AtomicBool>,
-) -> Result<usize, Error> {
+fn read_pipe(reader: &mut PipeReader, buf: &mut [u8], limits: &Limits) -> Result<usize, Error> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
     loop {
-        if buf.is_empty() || stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
-            return Ok(0);
-        }
-        let mut wait = limits.remaining()?;
-        if stop.is_some() {
-            wait = Some(wait.unwrap_or(IO_TICK).min(IO_TICK));
-        }
-        if let Some(wait) = wait {
+        if let Some(wait) = limits.remaining()? {
             match pipe_ready(reader, buf.len(), wait) {
                 Ok(Some(0)) => return Ok(0),
                 Ok(Some(n)) => match reader.read(&mut buf[..n]) {
@@ -428,30 +421,12 @@ impl Sink {
         Ok(())
     }
 
-    pub(crate) fn capture_pipe(
-        &self,
-        limits: &Arc<Limits>,
-    ) -> Result<(PipeWriter, PipeWorker), Error> {
-        let (mut reader, writer) = io::pipe().map_err(io_error)?;
-        let sink = self.clone();
-        let worker = PipeWorker::spawn(limits, move |limits, stop| {
-            let mut buf = [0; IO_CHUNK];
-            loop {
-                let n = read_pipe(&mut reader, &mut buf, limits, Some(stop))?;
-                if n == 0 {
-                    return Ok(());
-                }
-                sink.write(&buf[..n])?;
-            }
-        })?;
-        Ok((writer, worker))
-    }
-
-    pub(crate) fn stdio(&self) -> Result<Stdio, Error> {
+    pub(crate) fn stdio(&self, stream: OutputStream) -> Result<Stdio, Error> {
         Ok(match self {
             Self::Null => Stdio::null(),
-            Self::Stdout => inherited_stdout()?,
-            Self::Stderr => Stdio::inherit(),
+            Self::Stdout if stream == OutputStream::Stderr => duplicate_stdio(io::stdout())?,
+            Self::Stderr if stream == OutputStream::Stdout => duplicate_stdio(io::stderr())?,
+            Self::Stdout | Self::Stderr => Stdio::inherit(),
             Self::File(file) => Stdio::from(file.try_clone().map_err(io_error)?),
             Self::Pipe(writer) => Stdio::from(writer.try_clone().map_err(io_error)?),
             Self::Capture(_) => Stdio::piped(),
@@ -471,9 +446,8 @@ impl Sink {
 }
 
 #[cfg(unix)]
-fn inherited_stdout() -> Result<Stdio, Error> {
-    use std::os::fd::AsFd as _;
-    io::stdout()
+fn duplicate_stdio(stream: impl std::os::fd::AsFd) -> Result<Stdio, Error> {
+    stream
         .as_fd()
         .try_clone_to_owned()
         .map(Stdio::from)
@@ -481,9 +455,8 @@ fn inherited_stdout() -> Result<Stdio, Error> {
 }
 
 #[cfg(windows)]
-fn inherited_stdout() -> Result<Stdio, Error> {
-    use std::os::windows::io::AsHandle as _;
-    io::stdout()
+fn duplicate_stdio(stream: impl std::os::windows::io::AsHandle) -> Result<Stdio, Error> {
+    stream
         .as_handle()
         .try_clone_to_owned()
         .map(Stdio::from)
@@ -491,7 +464,7 @@ fn inherited_stdout() -> Result<Stdio, Error> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn inherited_stdout() -> Result<Stdio, Error> {
+fn duplicate_stdio<T>(_stream: T) -> Result<Stdio, Error> {
     Ok(Stdio::inherit())
 }
 

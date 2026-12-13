@@ -98,7 +98,7 @@ predicate    = "!", predicate | "(", condition, ")" | "true" | "false"
 compare-op   = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
 test-op      = "-e" | "-f" | "-d" | "-s" | "-L" | "-x" | "-z" | "-n" ;
 redirect     = (">" | ">>" | "2>" | "2>>" | "&>" | "&>>" | "<<<"), word
-             | "2>&1" | "<", (word | group) | "<<", delimiter ;
+             | "2>&1" | "1>&2" | "<", (word | group) | "<<", delimiter ;
 sum          = product, { ("+" | "-"), product } ;
 product      = unary, { ("*" | "/" | "%"), unary } ;
 unary        = ("+" | "-"), unary | "(", sum, ")" | decimal | "$", (name | decimal | "#") ;
@@ -191,6 +191,7 @@ opening or truncating a file is an effect and is not undone if a later operation
 | `2>> FILE` | Append stderr |
 | `< FILE` | Read stdin from file |
 | `2>&1` | Duplicate the current stdout destination onto stderr at this point |
+| `1>&2` | Duplicate the current stderr destination onto stdout at this point |
 | `&> FILE` | Route stdout and stderr to a newly opened destination |
 | `&>> FILE` | Append stdout and stderr to a destination |
 | `<<< WORD` | Supply a here-string as stdin |
@@ -242,8 +243,11 @@ search nothing; relative entries are cwd-relative. On Windows, suffix lookup use
 with `.COM;.EXE;.BAT;.CMD` when absent or empty. The resolver accepts only an exact `.exe` path
 there, rather than letting the process launcher substitute a different file. An existing
 unsupported file candidate is denied. Only a bare-name resolution miss permits
-fallback. An explicit path miss is status `127`; a denied target or an unrecognized executable
-format is `126`. Failure after a successful launch never triggers a fallback.
+fallback. An explicit path miss is status `127`; a denied target is `126`. On Linux and Windows,
+an unrecognized executable format is `126`. On macOS, Darwin's `posix_spawnp`/`execvp` can retry
+via `/bin/sh` when the kernel returns `ENOEXEC` for an executable with no Mach-O header or `#!`
+shebang. Malformed or incompatible Mach-O binaries rejected with `EBADEXEC` or `EBADARCH` return
+`126` instead. Failure after a successful launch never triggers a `.vrun` fallback.
 
 The portable fallback profiles are intentionally subsets, not GNU/POSIX promises:
 
@@ -266,7 +270,9 @@ are rejected before file effects. `rm`, `cp`, `mv`, and `touch` reject empty ope
 rejects operands whose last path component is `.` or `..`. These `rm` checks apply to all operands
 before resolving paths or deleting anything, even with `-f`. `cp` and `mv` use the source basename
 under an existing destination directory, but do not follow a directory symlink as that directory.
-Filesystem utilities resolve relative paths from script cwd. They do
+Trailing separators on symlink operands do not make them directories: `rm` and `mv` refuse
+those operands, and `cp` and `touch` still reject the links. Filesystem utilities resolve
+relative paths from script cwd. They do
 not provide filesystem confinement or protection against concurrent path replacement.
 
 ## Resource limits and errors

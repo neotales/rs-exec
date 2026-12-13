@@ -274,7 +274,7 @@ fn validate(script: &Block, depth: usize) -> Result<(), Error> {
                 | Redirect::HereString(w)
                 | Redirect::HereDoc(w) => stack.push(Item::Word(w, d, false)),
                 Redirect::StdinCommand(s) => stack.push(Item::Block(s, d + 1)),
-                Redirect::StderrToStdout => {}
+                Redirect::StderrToStdout | Redirect::StdoutToStderr => {}
             },
         }
     }
@@ -566,6 +566,8 @@ pub enum Redirect {
     StdinCommand(Box<Block>),
     /// `2>&1`: duplicate standard output to standard error.
     StderrToStdout,
+    /// `1>&2`: duplicate standard error to standard output.
+    StdoutToStderr,
     /// `&> path`: redirect both output streams to a new file.
     BothCreate(Word),
     /// `&>> path`: append both output streams to a file.

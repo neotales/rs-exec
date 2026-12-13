@@ -1094,6 +1094,7 @@ impl<'a> Parser<'a> {
                             | TokenKind::ErrGtGt
                             | TokenKind::Lt
                             | TokenKind::StderrToStdout
+                            | TokenKind::StdoutToStderr
                             | TokenKind::BothCreate
                             | TokenKind::BothAppend
                             | TokenKind::HereString
@@ -1226,6 +1227,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::ErrGtGt
                     | TokenKind::Lt
                     | TokenKind::StderrToStdout
+                    | TokenKind::StdoutToStderr
                     | TokenKind::BothCreate
                     | TokenKind::BothAppend
                     | TokenKind::HereString
@@ -1242,6 +1244,7 @@ impl<'a> Parser<'a> {
             TokenKind::ErrGt => Ok(Redirect::StderrCreate(self.expect_word("2>")?)),
             TokenKind::ErrGtGt => Ok(Redirect::StderrAppend(self.expect_word("2>>")?)),
             TokenKind::StderrToStdout => Ok(Redirect::StderrToStdout),
+            TokenKind::StdoutToStderr => Ok(Redirect::StdoutToStderr),
             TokenKind::BothCreate => Ok(Redirect::BothCreate(self.expect_word("&>")?)),
             TokenKind::BothAppend => Ok(Redirect::BothAppend(self.expect_word("&>>")?)),
             TokenKind::HereString => Ok(Redirect::HereString(self.expect_word("<<<")?)),
@@ -1462,6 +1465,7 @@ fn describe_token(kind: &TokenKind) -> &'static str {
         TokenKind::ErrGt => "'2>'",
         TokenKind::ErrGtGt => "'2>>'",
         TokenKind::StderrToStdout => "'2>&1'",
+        TokenKind::StdoutToStderr => "'1>&2'",
         TokenKind::BothCreate => "'&>'",
         TokenKind::BothAppend => "'&>>'",
         TokenKind::HereString => "'<<<'",

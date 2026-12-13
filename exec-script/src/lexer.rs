@@ -22,6 +22,7 @@ pub(crate) enum TokenKind {
     ErrGt,
     ErrGtGt,
     StderrToStdout,
+    StdoutToStderr,
     BothCreate,
     BothAppend,
     HereString,
@@ -389,6 +390,12 @@ impl Lexer<'_> {
                 } else {
                     TokenKind::Gt
                 }
+            }
+            '1' if self.src[self.pos..].starts_with("1>&2") => {
+                for _ in 0..4 {
+                    self.advance();
+                }
+                TokenKind::StdoutToStderr
             }
             '2' if self.peek_at(1) == Some('>') => {
                 self.advance();

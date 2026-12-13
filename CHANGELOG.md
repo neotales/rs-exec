@@ -10,6 +10,8 @@ the exact matching `neotales-exec` release. The normal dependency graph contains
 - Managed `status`, `output`, `exec`, `run`, and `quiet` now share supervised wait and cleanup.
   `status()` still returns the native `ExitStatus`; the change is supervised execution, not a return
   type change. A managed deadline starts before spawning; raw `spawn()` is still caller-managed.
+- Managed commands can merge stderr into the stdout pipe with `merge_stderr(true)` and set
+  independent byte limits and overflow policies for stdout and stderr.
 - `Error::Terminated` now carries the program and status; update destructuring to
   `Error::Terminated { program, .. }`. `Command::parse` and `Command::pipe_parse` now use strict
   quoting: malformed quoting returns an error instead of being accepted permissively. Default
@@ -47,7 +49,7 @@ the exact matching `neotales-exec` release. The normal dependency graph contains
   Use `Script::statements()` and `Block::statements()` to inspect parsed trees. Match errors with a
   wildcard.
 - Loops, checked arithmetic, `"$@"`, `$#`, `shift`, `set -e`/`set +e`, `!`, here-strings,
-  heredocs, and ordered descriptor duplication are defined in the
+  heredocs, and ordered descriptor duplication (`2>&1`, `1>&2`) are defined in the
   [`.vrun` specification](exec-script/docs/vrun-spec.md). Startup initializes `PWD`; an
   absent positional argument expands to empty. Quoted command names are not control keywords.
 - Multi-stage pipelines stream concurrently and isolate **all** stages. Move `cd`, `export`,

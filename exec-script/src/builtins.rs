@@ -605,6 +605,29 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+fn filesystem_operand(cwd: &Path, raw: &str) -> (std::path::PathBuf, bool) {
+    use std::path::Component;
+
+    // A trailing separator can make symlink_metadata follow the final link. Strip only
+    // separators: keep root and prefix spellings intact and don't collapse '.' or '..'.
+    let path = Path::new(raw);
+    let operand = if path
+        .components()
+        .all(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+    {
+        raw
+    } else if matches!(path.components().next(), Some(Component::Prefix(p)) if p.kind().is_verbatim())
+    {
+        raw.trim_end_matches('\\')
+    } else {
+        raw.trim_end_matches(std::path::is_separator)
+    };
+    (
+        resolve_script_path(cwd, operand),
+        operand.len() != raw.len(),
+    )
+}
+
 fn walk_args<'a>(args: &'a [String], flags: &str) -> Result<(Vec<&'a str>, bool, bool), Error> {
     let mut paths = Vec::new();
     let mut recursive = false;
@@ -660,14 +683,18 @@ fn walk_rm(args: &[String], cwd: &Path, limits: &Limits) -> Result<(), Error> {
     }
     let mut visits = 0usize;
     for raw in paths {
-        let path = resolve_script_path(cwd, raw);
+        let (path, had_separator) = filesystem_operand(cwd, raw);
         check_components(&path, true, limits)?;
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(walk_error()),
         };
-        if !is_link(&metadata) {
+        if is_link(&metadata) {
+            if had_separator {
+                return Err(walk_error());
+            }
+        } else {
             let canonical = std::fs::canonicalize(&path).map_err(|_| walk_error())?;
             if canonical.parent().is_none() {
                 return Err(walk_error());
@@ -723,8 +750,8 @@ fn walk_cp(args: &[String], cwd: &Path, limits: &Limits) -> Result<(), Error> {
     if paths.iter().any(|path| path.is_empty()) {
         return Err(walk_error());
     }
-    let src = resolve_script_path(cwd, paths[0]);
-    let mut dst = resolve_script_path(cwd, paths[1]);
+    let (src, _) = filesystem_operand(cwd, paths[0]);
+    let (mut dst, _) = filesystem_operand(cwd, paths[1]);
     check_components(&src, false, limits)?;
     check_components(&dst, false, limits)?;
     if dst.is_dir() {
@@ -838,14 +865,21 @@ fn fallback_mv(args: &[String], cwd: &Path) -> FallbackOutput {
     if src.is_empty() || dst.is_empty() {
         return utility_error("mv", "empty operand");
     }
-    let src = resolve_script_path(cwd, src);
-    let mut dst = resolve_script_path(cwd, dst);
-    if dst
-        .symlink_metadata()
-        .is_ok_and(|meta| !is_link(&meta) && meta.is_dir())
-        && let Some(n) = src.file_name()
-    {
-        dst.push(n);
+    let (src, src_had_separator) = filesystem_operand(cwd, src);
+    let (mut dst, dst_had_separator) = filesystem_operand(cwd, dst);
+    if src_had_separator && src.symlink_metadata().is_ok_and(|meta| is_link(&meta)) {
+        return utility_error("mv", "source is a link");
+    }
+    if let Ok(meta) = dst.symlink_metadata() {
+        if is_link(&meta) {
+            if dst_had_separator {
+                return utility_error("mv", "destination is a link");
+            }
+        } else if meta.is_dir()
+            && let Some(n) = src.file_name()
+        {
+            dst.push(n);
+        }
     }
     match dst.symlink_metadata() {
         Ok(meta) if !force || meta.is_dir() => {
@@ -872,7 +906,7 @@ fn fallback_touch(args: &[String], cwd: &Path) -> FallbackOutput {
         return utility_error("touch", "empty operand");
     }
     for raw in paths {
-        let p = resolve_script_path(cwd, raw);
+        let (p, _) = filesystem_operand(cwd, raw);
         // This is a pathname preflight, not a race-free no-follow open. A concurrent
         // replacement between metadata and open can still change the entry type.
         let create = match std::fs::symlink_metadata(&p) {

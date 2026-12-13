@@ -8,14 +8,13 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use neotales_dotenv::QuoteStyle;
 use neotales_env::{EnvError, ExpandOptions, LimitKind};
-use neotales_exec::{Command, ResolveError};
+use neotales_exec::{Command, OutputStream, ResolveError};
 
 use crate::Error;
 use crate::ast::{
@@ -329,6 +328,9 @@ impl Runner {
 
     /// Runs an already parsed script, inheriting unredirected standard streams.
     ///
+    /// As with [`Self::run`], fallback utilities cannot read inherited stdin with a deadline.
+    /// Redirect their input or use [`Self::no_timeout`] when blocking reads are acceptable.
+    ///
     /// # Errors
     /// Returns execution errors, including budget exhaustion.
     pub fn run_parsed(&self, script: &Script) -> Result<ScriptOutput, Error> {
@@ -344,6 +346,9 @@ impl Runner {
     }
 
     /// Reads source relative to the host working directory and runs it with inherited stdio.
+    ///
+    /// As with [`Self::run`], fallback utilities cannot read inherited stdin with a deadline.
+    /// Redirect their input or use [`Self::no_timeout`] when blocking reads are acceptable.
     ///
     /// # Errors
     /// Returns file, parse or execution errors.
@@ -1015,6 +1020,7 @@ impl State<'_> {
                     routes.err = sink;
                 }
                 Redirect::StderrToStdout => routes.err = routes.out.clone(),
+                Redirect::StdoutToStderr => routes.out = routes.err.clone(),
                 Redirect::StdinFile(word) => routes.input = self.open_input(word, &routes)?,
                 Redirect::StdinCommand(script) => {
                     routes.input = Input::bytes(self.substitute(script, &routes)?.1)?;
@@ -1122,48 +1128,36 @@ impl State<'_> {
             .current_dir(&self.cwd)
             .args_owned(args.map(Into::into))
             .stdin(stdin);
-        let out_policy = routes.out.capture_policy();
-        let err_policy = routes.err.capture_policy();
-        // The core supervisor has one capture policy per process. When the two
-        // descriptors are duplicated or have different policies, use a separate
-        // drainer for the exceptional sink to retain descriptor order and limits.
-        let merged = routes.out.same_capture(&routes.err);
-        let mut drain = None;
-        if merged {
-            let (pipe, worker) = routes.out.capture_pipe(&self.limits)?;
-            command = command
-                .stdout(pipe.try_clone().map_err(io_error)?)
-                .stderr(pipe);
-            drain = Some(worker);
+        if routes.out.same_capture(&routes.err) {
+            // Leave stdout unset so core owns both ends of the shared capture pipe.
+            command = command.merge_stderr(true);
         } else {
-            command = command.stdout(stdout_stdio(&routes.out)?);
-            if matches!(routes.err, Sink::Stdout) {
-                command = command.stderr(routes.err.stdio()?);
-            } else if out_policy.is_some() && err_policy.is_some() && out_policy != err_policy {
-                let (pipe, worker) = routes.err.capture_pipe(&self.limits)?;
-                command = command.stderr(pipe);
-                drain = Some(worker);
-            } else {
-                command = command.stderr(routes.err.stdio()?);
-            }
-            if let Some((Some(cap), hard)) = out_policy.or(err_policy) {
-                command = command.max_output_bytes(cap).fail_on_output_limit(hard);
-            }
+            command = command
+                .stdout(routes.out.stdio(OutputStream::Stdout)?)
+                .stderr(routes.err.stdio(OutputStream::Stderr)?);
+        }
+        if let Some((Some(cap), hard)) = routes.out.capture_policy() {
+            command = command.max_stdout_bytes(cap).fail_on_stdout_limit(hard);
+        }
+        if let Some((Some(cap), hard)) = routes.err.capture_policy() {
+            command = command.max_stderr_bytes(cap).fail_on_stderr_limit(hard);
         }
         if let Some(timeout) = self.limits.remaining()? {
             command = command.timeout(timeout);
         }
         let output = command.output().map_err(Error::from);
         let written = writer.map_or(Ok(()), |worker| worker.finish(true));
-        let drained = drain.map_or(Ok(()), |worker| worker.finish(output.is_err()));
-        // A drain reaching the deadline (or hitting its own byte cap) must not hide
-        // an incomplete OS process cleanup.
-        let output = if output.as_ref().is_err_and(cleanup_incomplete) {
-            output
-        } else {
-            drained.and(written)?;
-            output
-        };
+        // Preserve supervision failures if the input writer also failed during cancellation.
+        if !matches!(
+            output,
+            Err(Error::Exec(
+                neotales_exec::Error::CleanupIncomplete { .. }
+                    | neotales_exec::Error::TimedOut { .. }
+                    | neotales_exec::Error::OutputTooLarge { .. }
+            ))
+        ) {
+            written?;
+        }
         match output {
             Ok(output) => {
                 routes
@@ -1545,14 +1539,6 @@ fn builtin_error(name: &str, message: &str) -> Error {
 
 fn pipe_closed(err: &Error) -> bool {
     matches!(err, Error::Io { source, .. } if source.kind() == io::ErrorKind::BrokenPipe)
-}
-
-fn stdout_stdio(sink: &Sink) -> Result<Stdio, Error> {
-    if matches!(sink, Sink::Stdout) {
-        Ok(Stdio::inherit())
-    } else {
-        sink.stdio()
-    }
 }
 
 fn prefer_failure<T>(earlier: Result<T, Error>, later: Result<T, Error>) -> Result<T, Error> {

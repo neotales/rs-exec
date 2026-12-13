@@ -301,6 +301,88 @@ fn external_capture_reports_exact_and_over_limit_per_stream() {
     assert_eq!(over.stdout, exact.stdout);
     assert_eq!(over.stdout, b"ab");
     assert!(!exact.stdout_truncated() && over.stdout_truncated() && !over.stderr_truncated());
+
+    let exact = runner
+        .output("/bin/sh -c 'printf a; printf b >&2' 1>&2")
+        .unwrap();
+    let over = runner
+        .output("/bin/sh -c 'printf a; printf bc >&2' 1>&2")
+        .unwrap();
+    assert_eq!(exact.stderr, b"ab");
+    assert_eq!(over.stderr, exact.stderr);
+    assert_eq!(over.stdout, b"");
+    assert!(!exact.stderr_truncated() && over.stderr_truncated() && !over.stdout_truncated());
+}
+
+#[cfg(unix)]
+#[test]
+fn merged_external_capture_timeout_kills_grandchild_after_leader_exits() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+
+    let dir = Scratch::new();
+    let start = Instant::now();
+    let result = dir
+        .runner()
+        .timeout(Duration::from_millis(150))
+        .output("/bin/sh -c '/bin/sleep 10 & echo $! > grandchild; exit 0' 2>&1");
+    let elapsed = start.elapsed();
+    let pid: i32 = fs::read_to_string(dir.0.join("grandchild"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    let pid_arg = pid.to_string();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if kill(Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH) {
+            break;
+        }
+        // PID existence alone is not a liveness check: reaping the orphan is up to init.
+        let ps = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid_arg])
+            .output()
+            .unwrap();
+        if ps.stdout.trim_ascii_start().starts_with(b"Z")
+            || kill(Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH)
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            panic!("grandchild still running after merged capture timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn external_substitution_enforces_independent_capture_policies() {
+    let dir = Scratch::new();
+    let runner = dir.runner().max_output_bytes(2);
+    let result = runner
+        .output(r#"echo "$(/bin/sh -c 'printf abc; printf def >&2')""#)
+        .unwrap();
+    assert_eq!(result.stdout, b"ab");
+    assert_eq!(result.stderr, b"de");
+    assert!(result.stdout_truncated() && result.stderr_truncated());
+
+    let oversized = fs::File::create(dir.0.join("large")).unwrap();
+    oversized.set_len(17 * 1024 * 1024).unwrap();
+    drop(oversized);
+    for source in [
+        r#"echo "$(/bin/cat large)""#,
+        r#"echo "$(/bin/cat large 2>&1)""#,
+    ] {
+        assert!(matches!(
+            runner.output(source),
+            Err(Error::IntermediateLimit)
+        ));
+    }
 }
 
 #[cfg(unix)]
@@ -361,6 +443,14 @@ fn external_path_shadow_and_enoexec_use_the_resolved_file() {
     let result = runner.output("echo 2>&1").unwrap();
     assert_eq!(result.lines(), ["stdout", "stderr"]);
     assert_eq!(result.stderr, [] as [u8; 0]);
+
+    #[cfg(target_os = "macos")]
+    {
+        fs::write(&echo, "printf native-shell-fallback").unwrap();
+        let result = runner.output("echo").unwrap();
+        assert_eq!(result.code, 0);
+        assert_eq!(result.stdout, b"native-shell-fallback");
+    }
 
     // Linux returns ENOEXEC; macOS returns EBADEXEC/EBADARCH without posix_spawnp's shell fallback.
     let header: Vec<u8> = [0xfeed_facf_u32, 0, 0, 2, 1, 1024, 0, 0]
@@ -447,6 +537,43 @@ fn filesystem_fallbacks_reject_empty_cp_mv_and_touch_operands() {
     }
     assert!(!dir.0.join("dst").exists());
     assert_eq!(fs::read(dir.0.join("src")).unwrap(), b"source");
+}
+
+#[cfg(unix)]
+#[test]
+fn filesystem_fallbacks_do_not_follow_links_with_trailing_separators() {
+    use std::os::unix::fs::symlink;
+
+    for source in [
+        "rm -rf dir-link/",
+        "mv src dir-link/",
+        "cp src dir-link/",
+        "touch dir-link/",
+        "touch file-link/",
+    ] {
+        let dir = Scratch::new();
+        fs::create_dir(dir.0.join("target")).unwrap();
+        let keep = dir.0.join("target/keep");
+        fs::write(&keep, b"keep").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&keep)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_000)))
+            .unwrap();
+        let modified = keep.metadata().unwrap().modified().unwrap();
+        fs::write(dir.0.join("src"), b"source").unwrap();
+        symlink("target", dir.0.join("dir-link")).unwrap();
+        symlink("target/keep", dir.0.join("file-link")).unwrap();
+
+        assert_eq!(dir.runner().output(source).unwrap().code, 1, "{source}");
+        assert_eq!(fs::read(&keep).unwrap(), b"keep", "{source}");
+        assert_eq!(keep.metadata().unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read_dir(dir.0.join("target")).unwrap().count(), 1);
+        assert_eq!(fs::read(dir.0.join("src")).unwrap(), b"source");
+        assert!(dir.0.join("dir-link").is_symlink());
+        assert!(dir.0.join("file-link").is_symlink());
+    }
 }
 
 #[cfg(unix)]
