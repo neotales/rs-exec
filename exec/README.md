@@ -54,7 +54,7 @@ transport. The default policy retains a prefix and drains the rest. Choose
 launch and includes pipe drain. A synchronous OS spawn or log hook cannot be interrupted.
 Timeouts and aborting capture limits enable Unix process groups or Windows job objects.
 Unix descendants that leave the group are outside its control. Cleanup signals remaining stages
-before reaping and has a separate grace period. Incomplete cleanup is reported as an error, but
+and has a separate grace period. Incomplete cleanup is reported as an error, but
 an already-exited process group does not count as incomplete or mask the output-limit error.
 Windows jobs currently lack kill-on-close, so host death cannot guarantee descendant termination.
 On Unix, a normal leader exit with closed pipes can leave descendants running; defining stronger

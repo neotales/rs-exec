@@ -28,14 +28,18 @@ fn global_defaults_snapshot_once_and_resolve_per_stage() {
     assert_eq!(set_defaults(configured), CommandDefaults::new());
     assert_eq!(defaults(), configured);
 
-    assert!(matches!(
-        write("abcdef").output().unwrap_err(),
-        Error::OutputTooLarge {
-            stream: OutputStream::Stdout,
-            limit: 4,
-            ..
-        },
-    ));
+    let err = write("abcdef").output().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::OutputTooLarge {
+                stream: OutputStream::Stdout,
+                limit: 4,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
     let out = write("abcdef")
         .output_limit_policy(OutputLimitPolicy::Truncate)
         .output()
@@ -52,26 +56,34 @@ fn global_defaults_snapshot_once_and_resolve_per_stage() {
     );
 
     // Clearing a limit on one stage does not clear a limit inherited by another.
-    let result = write("x").no_output_limit().pipe(write("abcdef")).output();
-    assert!(matches!(
-        result,
-        Err(Error::OutputTooLarge { limit: 4, .. })
-    ));
-    let result = write("x").ignore_defaults().pipe(write("abcdef")).output();
-    assert!(matches!(
-        result,
-        Err(Error::OutputTooLarge { limit: 4, .. })
-    ));
+    let err = write("x")
+        .no_output_limit()
+        .pipe(write("abcdef"))
+        .output()
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::OutputTooLarge { limit: 4, .. }),
+        "unexpected error: {err:?}"
+    );
+    let err = write("x")
+        .ignore_defaults()
+        .pipe(write("abcdef"))
+        .output()
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::OutputTooLarge { limit: 4, .. }),
+        "unexpected error: {err:?}"
+    );
 
     let mut first = write("x");
     let _logger = first.add_logger(|_| {
         reset_defaults();
     });
-    let result = first.pipe(write("abcdef")).output();
-    assert!(matches!(
-        result,
-        Err(Error::OutputTooLarge { limit: 4, .. })
-    ));
+    let err = first.pipe(write("abcdef")).output().unwrap_err();
+    assert!(
+        matches!(err, Error::OutputTooLarge { limit: 4, .. }),
+        "unexpected error: {err:?}"
+    );
     assert_eq!(defaults(), CommandDefaults::new());
 }
 

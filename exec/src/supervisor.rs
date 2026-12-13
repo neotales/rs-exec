@@ -125,6 +125,23 @@ impl ChildStage {
         // terminate the entire job explicitly: the std process-wrap job does not kill on close.
         if self.status.is_none() || matches!(self.process, ChildProcess::Wrapped(_)) {
             let result = self.process.child().start_kill();
+            #[cfg(unix)]
+            let result = if self.status.is_none()
+                && matches!(self.process, ChildProcess::Wrapped(_))
+                && result.as_ref().is_err_and(|error| {
+                    error.raw_os_error() == Some(nix::errno::Errno::EPERM as i32)
+                }) {
+                // Darwin can report EPERM for a group with only a zombie leader. Reap it
+                // nonblockingly, then let the group signal distinguish ESRCH from a real denial.
+                self.status = self.process.child().try_wait().ok().flatten();
+                if self.status.is_some() {
+                    self.process.child().start_kill()
+                } else {
+                    result
+                }
+            } else {
+                result
+            };
             record_signal(result, &mut self.signalled, &mut self.signal_failed);
         } else {
             self.signalled = true;
@@ -301,8 +318,9 @@ impl Supervisor {
     pub(crate) fn stop(&mut self) -> bool {
         self.armed = false;
         let started = Instant::now();
-        // First send termination to every stage. No reaping or joining until all have been
-        // signalled (or, on EINTR, attempted). Cancelling readers then closes their pipe ends.
+        // Attempt termination of every stage before joining readers or starting the reap loop.
+        // A denied group signal can require a nonblocking reap before retrying it.
+        // Cancelling readers then closes their pipe ends.
         for child in &mut self.children {
             child.signal();
         }
@@ -460,7 +478,9 @@ fn read_chunk(reader: &mut impl PipeRead, chunk: &mut [u8]) -> io::Result<usize>
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use nix::errno::Errno;
     use std::os::fd::{AsFd, BorrowedFd};
+    use std::os::unix::process::ExitStatusExt;
 
     #[test]
     fn signal_errors_are_distinct_from_interruption() {
@@ -477,6 +497,93 @@ mod tests {
             &mut failed,
         );
         assert!(signalled && failed);
+    }
+
+    #[derive(Debug)]
+    enum GroupAction {
+        Signal(Result<(), Errno>),
+        Reap(Option<ExitStatus>),
+    }
+
+    // Inject killpg/wait results to cover cleanup decisions without a kernel race or setuid child.
+    #[derive(Debug)]
+    struct ScriptedGroup(std::vec::IntoIter<GroupAction>);
+
+    impl ChildWrapper for ScriptedGroup {
+        fn inner(&self) -> &dyn ChildWrapper {
+            self
+        }
+
+        fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+            self
+        }
+
+        fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+            self
+        }
+
+        fn start_kill(&mut self) -> io::Result<()> {
+            let Some(GroupAction::Signal(result)) = self.0.next() else {
+                panic!("unexpected group signal");
+            };
+            result.map_err(Into::into)
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            let Some(GroupAction::Reap(status)) = self.0.next() else {
+                panic!("unexpected reap");
+            };
+            Ok(status)
+        }
+    }
+
+    #[test]
+    fn group_signal_retries_eperm_only_when_it_reaps_the_leader() {
+        use GroupAction::{Reap, Signal};
+
+        let exited = Some(ExitStatus::from_raw(0));
+        for (name, mut actions, status, expected_status, failed) in [
+            (
+                "empty group",
+                vec![Reap(exited), Signal(Err(Errno::ESRCH))],
+                None,
+                exited,
+                false,
+            ),
+            (
+                "signalable group",
+                vec![Reap(exited), Signal(Ok(()))],
+                None,
+                exited,
+                false,
+            ),
+            (
+                "persistent denial",
+                vec![Reap(exited), Signal(Err(Errno::EPERM))],
+                None,
+                exited,
+                true,
+            ),
+            ("live leader", vec![Reap(None)], None, None, true),
+            ("already reaped", vec![], exited, exited, true),
+        ] {
+            actions.insert(0, Signal(Err(Errno::EPERM)));
+            let mut child = ChildStage {
+                process: ChildProcess::Wrapped(Box::new(ScriptedGroup(actions.into_iter()))),
+                status,
+                stdout: Reader::default(),
+                stderr: Reader::default(),
+                signalled: false,
+                signal_failed: false,
+            };
+            child.signal();
+            assert!(child.signalled, "{name}: signal not finalized");
+            assert_eq!(child.signal_failed, failed, "{name}: signal failure");
+            assert_eq!(child.status, expected_status, "{name}: leader status");
+            let group: &dyn std::any::Any = child.process.child();
+            let group = group.downcast_ref::<ScriptedGroup>().unwrap();
+            assert!(group.0.as_slice().is_empty(), "{name}: missed group action");
+        }
     }
 
     // Drive the private reap-before-collect ordering without relying on thread scheduling.

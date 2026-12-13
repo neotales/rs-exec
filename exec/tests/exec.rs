@@ -310,32 +310,40 @@ fn capture_limit_counts_exact_bytes_and_drains_the_remainder() {
 #[test]
 fn abort_identifies_the_stream_and_stops_descendants() {
     let start = Instant::now();
-    let result = current_test("overflow-tree")
+    let err = current_test("overflow-tree")
         .max_output_bytes(1024)
         .fail_on_output_limit(true)
-        .output();
-    assert!(matches!(
-        result,
-        Err(Error::OutputTooLarge {
-            stream: OutputStream::Stdout,
-            limit: 1024,
-            ..
-        })
-    ));
+        .output()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::OutputTooLarge {
+                stream: OutputStream::Stdout,
+                limit: 1024,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
     assert!(start.elapsed() < Duration::from_secs(3));
 
-    let result = shell("printf abc >&2", "<nul set /p \"=abc\" 1>&2& exit /b 0")
+    let err = shell("printf abc >&2", "<nul set /p \"=abc\" 1>&2& exit /b 0")
         .max_output_bytes(2)
         .fail_on_output_limit(true)
-        .output();
-    assert!(matches!(
-        result,
-        Err(Error::OutputTooLarge {
-            stream: OutputStream::Stderr,
-            limit: 2,
-            ..
-        })
-    ));
+        .output()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::OutputTooLarge {
+                stream: OutputStream::Stderr,
+                limit: 2,
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
 }
 
 #[test]
