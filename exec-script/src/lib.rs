@@ -23,7 +23,7 @@ mod transport;
 
 pub use arithmetic::{Arithmetic, ArithmeticError, ArithmeticErrorKind, Span};
 pub use ast::{
-    CatchArm, CommandExpr, CompareOp, Condition, ForExpr, ForSource, IfBranch, IfExpr, List,
+    Block, CatchArm, CommandExpr, CompareOp, Condition, ForExpr, ForSource, IfBranch, IfExpr, List,
     ListOp, Node, Pipeline, Redirect, Script, SwitchArm, SwitchExpr, TestOp, TryExpr, WhileExpr,
     Word, WordPart,
 };

@@ -27,8 +27,13 @@ syn region vrunDoubleString start='"' end='"' contains=vrunVariable,vrunEscape,v
 syn region vrunCommandSubst start="\$(\%((\)\@!" end=")" contains=ALLBUT,vrunSingleString
 syn region vrunArithmetic start="\$((" end="))" contains=vrunVariable
 syn match vrunRedirect "2>&1\|&>>\|&>\|<<<"
-syn region vrunHereDoc start="<<\s*\z([A-Za-z_][A-Za-z0-9_]*\)" end="^\z1$" contains=vrunVariable,vrunCommandSubst,vrunArithmetic
-syn region vrunHereDocLiteral start="<<\s*'\z([^']\+\)'" end="^\z1$"
+" The transparent region owns the delimiter; a contained region colours only the body.
+syn cluster vrunHereDocHeader contains=vrunComment,vrunLineCont,vrunBuiltin,vrunFallback,vrunConditional,vrunControl,vrunBoolean,vrunTest,vrunOperator,vrunAssignment,vrunVariable,vrunSingleString,vrunDoubleString,vrunCommandSubst,vrunArithmetic,vrunRedirect
+syn region vrunHereDocOuter transparent keepend matchgroup=vrunRedirect start="\%(<\)\@<!<<[ \t]*\z([A-Za-z_][A-Za-z0-9_]*\)\>" end="^\z1$" contains=@vrunHereDocHeader,vrunHereDoc
+syn region vrunHereDocOuter transparent keepend matchgroup=vrunRedirect start="\%(<\)\@<!<<[ \t]*'\z([^']\+\)'" end="^\z1$" contains=@vrunHereDocHeader,vrunHereDocLiteral
+syn region vrunHereDocOuter transparent keepend matchgroup=vrunRedirect start='\%(<\)\@<!<<[ \t]*"\z([^"]\+\)"' end="^\z1$" contains=@vrunHereDocHeader,vrunHereDocLiteral
+syn region vrunHereDoc contained start="^" end="\%$" contains=vrunVariable,vrunCommandSubst,vrunArithmetic
+syn region vrunHereDocLiteral contained start="^" end="\%$"
 
 hi def link vrunComment Comment
 hi def link vrunLineCont SpecialChar

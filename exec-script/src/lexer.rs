@@ -1,6 +1,6 @@
 //! Lexer for portable `.vrun` scripts.
 
-use crate::ast::{MAX_NESTING_DEPTH, Script, Word, WordPart};
+use crate::ast::{Block, MAX_NESTING_DEPTH, Word, WordPart};
 use crate::error::Error;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -657,7 +657,7 @@ impl Lexer<'_> {
         })
     }
 
-    fn read_command_subst(&mut self) -> Result<Script, Error> {
+    fn read_command_subst(&mut self) -> Result<Block, Error> {
         self.advance(); // '$'
         self.read_command_subst_from_lparen()
     }
@@ -707,7 +707,7 @@ impl Lexer<'_> {
         })
     }
 
-    fn read_command_subst_from_lparen(&mut self) -> Result<Script, Error> {
+    fn read_command_subst_from_lparen(&mut self) -> Result<Block, Error> {
         #[derive(Clone, Copy)]
         enum Frame {
             Plain { depth: usize },
@@ -755,7 +755,7 @@ impl Lexer<'_> {
                             stack.pop();
                             if stack.is_empty() {
                                 check_heredocs_complete(&heredocs)?;
-                                return Script::parse_at(
+                                return Block::parse_at(
                                     &self.src[inner_start..self.pos - 1],
                                     self.depth + 1,
                                     inner_line,

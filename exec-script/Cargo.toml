@@ -18,7 +18,7 @@ neotales-env = "0.1"
 neotales-dotenv = "0.1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.1", default-features = false, features = ["poll"] }
+nix = { version = "0.31.1", default-features = false, features = ["fs", "poll"] }
 
 [target.'cfg(windows)'.dependencies]
 same-file = "1"

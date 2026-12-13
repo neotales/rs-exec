@@ -103,7 +103,7 @@ pub enum Error {
         /// The I/O failure, or a generic error if the worker panicked.
         source: io::Error,
     },
-    /// One or more processes or pipe readers did not stop within the cleanup grace period.
+    /// A termination signal failed, or processes or pipe readers did not stop in the grace period.
     CleanupIncomplete {
         /// The original failure that initiated cleanup.
         cause: Box<Error>,

@@ -188,7 +188,6 @@ fn fallback_cat_stream(
         parsing = false;
         operands.push(a.as_str());
     }
-    let mut reader = Some(io.input.reader(limits)?);
     let mut consumed = false;
     let mut formatter = CatFormatter::new(opts);
     let mut code = 0;
@@ -223,7 +222,7 @@ fn fallback_cat_stream(
                 continue;
             }
         } else {
-            reader.take().expect("stdin consumed once")
+            io.input.reader(limits)?
         };
         let mut buf = [0u8; 8192];
         let mut pending = Vec::new();
@@ -639,6 +638,26 @@ fn walk_rm(args: &[String], cwd: &Path, limits: &Limits) -> Result<(), Error> {
     if paths.is_empty() {
         return if force { Ok(()) } else { Err(walk_error()) };
     }
+    // Validate the entire operand set before performing any deletion.
+    if paths.iter().any(|raw| {
+        if raw.is_empty() {
+            return true;
+        }
+        // `Path::components` normalizes a trailing '.' away. Check the raw spelling,
+        // after any Windows drive prefix, using the target's own path separators.
+        let raw = match Path::new(raw).components().next() {
+            Some(std::path::Component::Prefix(prefix)) => &raw[prefix.as_os_str().len()..],
+            _ => raw,
+        };
+        let terminal = raw
+            .trim_end_matches(std::path::is_separator)
+            .rsplit(std::path::is_separator)
+            .next()
+            .unwrap_or(raw);
+        matches!(terminal, "." | "..") || raw.is_empty()
+    }) {
+        return Err(walk_error());
+    }
     let mut visits = 0usize;
     for raw in paths {
         let path = resolve_script_path(cwd, raw);
@@ -701,6 +720,9 @@ fn walk_cp(args: &[String], cwd: &Path, limits: &Limits) -> Result<(), Error> {
     if paths.len() != 2 {
         return Err(walk_error());
     }
+    if paths.iter().any(|path| path.is_empty()) {
+        return Err(walk_error());
+    }
     let src = resolve_script_path(cwd, paths[0]);
     let mut dst = resolve_script_path(cwd, paths[1]);
     check_components(&src, false, limits)?;
@@ -747,41 +769,63 @@ fn walk_cp(args: &[String], cwd: &Path, limits: &Limits) -> Result<(), Error> {
                 stack.push((entry.path(), dst.join(entry.file_name())));
             }
         } else if meta.is_file() {
-            if let Ok(existing) = std::fs::metadata(&dst) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt as _;
-                    if existing.dev() == meta.dev() && existing.ino() == meta.ino() {
-                        return Err(walk_error());
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    let _ = existing;
-                    if same_file::is_same_file(&src, &dst).map_err(|_| walk_error())? {
-                        return Err(walk_error());
-                    }
-                }
-                #[cfg(not(any(unix, windows)))]
-                let _ = existing;
-            }
-            let mut input = std::fs::File::open(&src).map_err(|_| walk_error())?;
-            let mut output = std::fs::File::create(&dst).map_err(|_| walk_error())?;
-            let mut buf = [0u8; 8192];
-            loop {
-                limits.check()?;
-                let n = input.read(&mut buf).map_err(|_| walk_error())?;
-                if n == 0 {
-                    break;
-                }
-                output.write_all(&buf[..n]).map_err(|_| walk_error())?;
-            }
-            std::fs::set_permissions(&dst, meta.permissions()).map_err(|_| walk_error())?;
+            copy_regular_file(&src, &dst, &meta, limits)?;
         } else {
             return Err(walk_error());
         }
     }
     Ok(())
+}
+
+fn copy_regular_file(
+    src: &Path,
+    dst: &Path,
+    source_meta: &std::fs::Metadata,
+    limits: &Limits,
+) -> Result<(), Error> {
+    let create = match dst.symlink_metadata() {
+        Ok(existing) if !is_link(&existing) && existing.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if existing.dev() == source_meta.dev() && existing.ino() == source_meta.ino() {
+                    return Err(walk_error());
+                }
+            }
+            #[cfg(windows)]
+            if same_file::is_same_file(src, dst).map_err(|_| walk_error())? {
+                return Err(walk_error());
+            }
+            false
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        _ => return Err(walk_error()),
+    };
+    let mut input = std::fs::File::open(src).map_err(|_| walk_error())?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(!create)
+        .create_new(create)
+        .open(dst)
+        .map_err(|_| walk_error())?;
+    let mut buf = [0; 8192];
+    loop {
+        limits.check()?;
+        let n = input.read(&mut buf).map_err(|_| walk_error())?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n]).map_err(|_| walk_error())?;
+    }
+    let permissions = source_meta.permissions();
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+    };
+    output
+        .set_permissions(permissions)
+        .map_err(|_| walk_error())
 }
 
 fn fallback_mv(args: &[String], cwd: &Path) -> FallbackOutput {
@@ -791,9 +835,14 @@ fn fallback_mv(args: &[String], cwd: &Path) -> FallbackOutput {
     let [src, dst] = paths.as_slice() else {
         return utility_error("mv", "expected SRC and DST");
     };
+    if src.is_empty() || dst.is_empty() {
+        return utility_error("mv", "empty operand");
+    }
     let src = resolve_script_path(cwd, src);
     let mut dst = resolve_script_path(cwd, dst);
-    if dst.is_dir()
+    if dst
+        .symlink_metadata()
+        .is_ok_and(|meta| !is_link(&meta) && meta.is_dir())
         && let Some(n) = src.file_name()
     {
         dst.push(n);
@@ -819,12 +868,22 @@ fn fallback_touch(args: &[String], cwd: &Path) -> FallbackOutput {
     if paths.is_empty() {
         return utility_error("touch", "missing operand");
     }
+    if paths.iter().any(|raw| raw.is_empty()) {
+        return utility_error("touch", "empty operand");
+    }
     for raw in paths {
         let p = resolve_script_path(cwd, raw);
+        // This is a pathname preflight, not a race-free no-follow open. A concurrent
+        // replacement between metadata and open can still change the entry type.
+        let create = match std::fs::symlink_metadata(&p) {
+            Ok(meta) if !is_link(&meta) && meta.is_file() => false,
+            Ok(_) => return utility_error("touch", "not a regular file"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => return utility_error("touch", "cannot access input"),
+        };
         let Ok(file) = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(false)
+            .create_new(create)
             .open(p)
         else {
             return utility_error("touch", "cannot open input");
@@ -1517,8 +1576,8 @@ mod tests {
             run_fallback(name, args, Path::new("."), &BTreeMap::new(), &io, &limits).unwrap();
         FallbackOutput {
             code,
-            stdout: io.out.take().unwrap(),
-            stderr: io.err.take().unwrap(),
+            stdout: io.out.take().unwrap().bytes,
+            stderr: io.err.take().unwrap().bytes,
         }
     }
 

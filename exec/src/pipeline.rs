@@ -78,6 +78,7 @@ impl Pipeline {
     }
 
     /// Uses separate process groups (Unix) or job objects (Windows) for each stage.
+    /// See [`Command::isolate_process_tree`] for platform limits.
     #[must_use]
     pub const fn isolate_process_tree(mut self, isolate: bool) -> Self {
         self.overrides.isolate(isolate);

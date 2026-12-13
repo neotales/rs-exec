@@ -8,9 +8,12 @@ the exact matching `neotales-exec` release. The normal dependency graph contains
 ### neotales-exec
 
 - Managed `status`, `output`, `exec`, `run`, and `quiet` now share supervised wait and cleanup.
-  A managed deadline starts before spawning; raw `spawn()` is still caller-managed.
-- `status()` returns the native `ExitStatus`. `Error::Terminated` carries that status; downstream
-  exhaustive error matches need a wildcard. Default diagnostic formatting omits raw input and output.
+  `status()` still returns the native `ExitStatus`; the change is supervised execution, not a return
+  type change. A managed deadline starts before spawning; raw `spawn()` is still caller-managed.
+- `Error::Terminated` now carries the program and status; update destructuring to
+  `Error::Terminated { program, .. }`. `Command::parse` and `Command::pipe_parse` now use strict
+  quoting: malformed quoting returns an error instead of being accepted permissively. Default
+  diagnostic formatting omits raw input and output.
 - Replace `output.stages` field access with `stages()`, `stage(index)`, `last_stage()`, or
   `stage_count()`. Stage byte slices borrow the same final-stage output that the result owns.
 - Use fluent `WhichOptions` and `Executable` configuration in place of public struct literals.
@@ -39,7 +42,10 @@ the exact matching `neotales-exec` release. The normal dependency graph contains
   template-shaped text now parse it as ordinary `.vrun` source. Use `$VAEL_OS` and the other
   read-only runtime facts instead of a separate rendering pass.
 - Parse once with `Script::parse`, then reuse it with `Runner::run_parsed` or `output_parsed`.
-  Public AST/result types are non-exhaustive. Match errors with a wildcard.
+  `.vrun` defaults to 100,000 loop-body entries and a five-minute timeout; override these with
+  `Runner::max_loop_iterations` and `Runner::timeout`, or disable the deadline with `Runner::no_timeout`.
+  Use `Script::statements()` and `Block::statements()` to inspect parsed trees. Match errors with a
+  wildcard.
 - Loops, checked arithmetic, `"$@"`, `$#`, `shift`, `set -e`/`set +e`, `!`, here-strings,
   heredocs, and ordered descriptor duplication are defined in the
   [`.vrun` specification](exec-script/docs/vrun-spec.md). Startup initializes `PWD`; an

@@ -18,6 +18,10 @@ in an isolated environment/state scope; a single-stage stateful builtin can muta
 script scope. A group `( ... )` executes in a subshell-like isolated scope. Redirections and child
 process effects are not rolled back on failure.
 
+Parsed roots are immutable and validated. Their statement lists and nested blocks can be inspected,
+but only a root returned by `Script::parse` (or a clone of it) can be passed to the parsed execution
+APIs. A nested block may depend on its enclosing control flow.
+
 ## Source and lexical rules
 
 Input is UTF-8. Newlines and semicolons separate statements; spaces and tabs separate words.
@@ -110,7 +114,8 @@ entire `for` source. `delimiter` is spelled as a bare or quoted word; its matchi
 has no leading or trailing padding. Empty `try` and `catch` blocks and duplicate catch status
 codes are invalid.
 
-Newlines may continue a logical chain or pipeline after its operator. Within a list, `&&` and `||`
+Consecutive lists require a semicolon or newline, even after a closing `)` or `}`. Newlines may
+continue a logical chain or pipeline after its operator. Within a list, `&&` and `||`
 are evaluated left-to-right with short-circuiting. A pipeline connects stdout of each stage to stdin
 of the next. The pipeline status is the final stage status; there is no `pipefail`. A leading `!`
 maps a completed nonzero status to `0` and a completed zero status to `1`. It does not invert an
@@ -138,8 +143,10 @@ supports `*` (zero or more characters) and `?` (one character) within each path 
 returns relative paths with UTF-8 names sorted by bytes. Dotfiles and dot directories do not
 match, and `**`, absolute patterns, and `..` are rejected. Subdirectory matching does not follow
 directory symlinks. `lines` splits on LF and removes a CR at the end of a line; interior empty
-lines are preserved, without adding a blank after a final LF. The loop variable's previous
-binding, including absence, is restored on exit. `while CONDITION { ... }` reevaluates its
+lines are preserved, without adding a blank after a final LF. If a `lines $(...)` producer returns
+a nonzero status, its captured stdout is discarded, no loop body runs, and the `for` statement
+returns that status. The loop variable's previous binding, including absence, is restored on
+exit. `while CONDITION { ... }` reevaluates its
 condition for each iteration.
 
 ## Environment, arguments, and status
@@ -212,9 +219,19 @@ taking its remainder by `-1`, is overflow.
 
 Unary condition tests include `-e` exists, `-f` regular file, `-d` directory, `-z` empty string,
 `-n` nonempty string, `-s` nonempty file, `-L` symbolic link, and `-x` executable. Comparison
-operators are `==`, `!=`, `<`, `<=`, `>`, and `>=`; their operand interpretation is numeric for
-valid supported numeric forms and otherwise lexical as defined by the implementation contract.
-Do not rely on locale-sensitive ordering.
+operators are `==`, `!=`, `<`, `<=`, `>`, and `>=`. Trim Unicode whitespace at both ends of each
+expanded operand for the numeric interpretations, then apply the first matching rule:
+
+1. If both operands are signed 128-bit decimal integers, compare them exactly. An optional ASCII
+   `+` or `-` must be followed by one or more ASCII digits; leading zeroes are allowed. The range
+   is −2¹²⁷ through 2¹²⁷−1.
+2. Otherwise, if both operands parse to finite IEEE 754 binary64 numbers, compare those numbers.
+   Accept an optional sign, a decimal significand (digits, digits followed by a dot and optional
+   digits, or a dot followed by digits), and an optional `e` or `E` exponent with optional sign and
+   at least one digit. Rounding is binary64; negative and positive zero compare equal. Do not
+   accept hexadecimal, separators, infinities, or NaN as numbers.
+3. Otherwise, compare the **untrimmed** expanded strings lexicographically by UTF-8 bytes, without
+   normalization, case folding, or locale-sensitive collation. A proper prefix sorts first.
 
 ## Utilities and resolution
 
@@ -222,7 +239,9 @@ An executable found on the effective script `PATH` takes precedence over a fallb
 except for language builtins that are always interpreted in-process. Resolve a candidate once
 from script cwd and PATH and launch that absolute path. Unset/empty PATH and empty PATH entries
 search nothing; relative entries are cwd-relative. On Windows, suffix lookup uses PATHEXT
-with `.COM;.EXE;.BAT;.CMD` when absent or empty. Only a bare-name resolution miss permits
+with `.COM;.EXE;.BAT;.CMD` when absent or empty. The resolver accepts only an exact `.exe` path
+there, rather than letting the process launcher substitute a different file. An existing
+unsupported file candidate is denied. Only a bare-name resolution miss permits
 fallback. An explicit path miss is status `127`; a denied target or an unrecognized executable
 format is `126`. Failure after a successful launch never triggers a fallback.
 
@@ -238,13 +257,16 @@ The portable fallback profiles are intentionally subsets, not GNU/POSIX promises
 | `mkdir` | Directories and `-p`; no portable mode-bit option |
 | `sleep` | One nonnegative decimal seconds operand or integral `ms` operand; observes runner timeout |
 | `rm` | `-r`/`-R`, `-f`, `-rf`; refuses filesystem root and does not traverse symlinks |
-| `cp` | `-r`/`-R`; no symlink traversal and refuses self-copy |
-| `mv` | `-f` replaces a file; rename semantics, without copy-on-cross-filesystem fallback |
-| `touch` | Create or update modification time without truncating existing contents |
+| `cp` | `-r`/`-R`; no symlink traversal or self-copy, and only regular files may be overwritten by file copies; copies only Unix mode bits `0o777` |
+| `mv` | `-f` permits replacing a non-directory entry; rename semantics, without copy-on-cross-filesystem fallback |
+| `touch` | Create or update modification time without truncating contents; rejects existing symlinks and other non-regular files |
 
 `sleep`, `rm`, `cp`, `mv` and `touch` accept `--` to end option parsing. Unsupported options
-are rejected before file effects. `cp` and `mv` use the source basename under an existing
-destination directory. Filesystem utilities resolve relative paths from script cwd. They do
+are rejected before file effects. `rm`, `cp`, `mv`, and `touch` reject empty operands; `rm` also
+rejects operands whose last path component is `.` or `..`. These `rm` checks apply to all operands
+before resolving paths or deleting anything, even with `-f`. `cp` and `mv` use the source basename
+under an existing destination directory, but do not follow a directory symlink as that directory.
+Filesystem utilities resolve relative paths from script cwd. They do
 not provide filesystem confinement or protection against concurrent path replacement.
 
 ## Resource limits and errors
@@ -254,16 +276,35 @@ budget is shared across subprocess execution, sleeps, reads, and directory walks
 for nested scripts. The defaults are 100,000 loop body entries (including nested loops and
 `continue`) and 300 seconds. A loop budget of zero allows no body entries. Parsing is bounded by
 1 MiB of UTF-8 source, 65,536 tokens per script, 100,000 AST nodes, and 64 combined nesting
-levels. Parameter expansion allows at most 64 nested references. A pipeline has at most 64
-stages. Exceeding a budget is a runtime or parse error, never a catchable status. The deadline
-is checked around filesystem calls but cannot forcibly interrupt a synchronous kernel operation
-or an application hook. A runner is not a sandbox.
+levels. Parameter expansion allows at most 64 nested references. A pipeline has at most 64 stages;
+the script shares a budget of 64 pipeline stage and interpreter pipe workers, including nested
+pipelines. The aggregate live interpreter environment is limited to 16 MiB, counting UTF-8 key
+and value bytes plus two bytes per entry. Shared snapshots are counted once, but copied scopes
+and saved bindings count separately, as do environment copies prepared for active child commands.
+Host-owned runner configuration and memory inside subprocesses are not included. Exceeding a budget
+is a runtime or parse error, never a catchable status.
 
-`max_output_bytes` limits captured final stdout and stderr only. It must not truncate pipeline input,
-process-substitution transport, or output redirected to a file. Materialized intermediate
+With a deadline, a fallback utility may not read inherited stdin: the runner returns
+`BoundedInheritedStdin` rather than blocking on a stream owned by the host. Redirect input, use
+an output-capturing entry point (which supplies EOF), or explicitly disable the deadline if a
+blocking inherited read is acceptable. External commands can inherit stdin under supervision.
+Materialized stdin uses an owned, cancellable pipe writer. The deadline cannot forcibly interrupt
+an application hook or a synchronous kernel operation such as filesystem I/O or writes to
+inherited streams or ordinary pipeline pipes. When subprocess cleanup is incomplete, a pipe
+drain's timeout does not hide the cleanup error.
+A runner is not a sandbox.
+
+`max_output_bytes` limits each final capture stream independently (unlimited by default).
+`ScriptOutput` flags each stream whose capture discarded bytes. Exactly meeting the limit does
+not set the flag, and output redirected from stderr to the stdout capture counts against stdout.
+The limit must not truncate pipeline input, process-substitution transport, or output redirected
+to a file. Materialized intermediate
 values have a separate 16 MiB limit and produce an explicit error rather than truncated input.
 Errors can follow effects that have already occurred; the runner does not promise rollback.
 Debug formatting and default diagnostics do not expose environment values or raw sensitive paths.
+External commands do not invoke process-wide `neotales_exec` loggers by default. Hosts can
+explicitly opt in with `Runner::inherit_exec_logger(true)`, which exposes the raw expanded argv,
+executable path and working directory to those hooks.
 
 ## Conformance
 

@@ -89,6 +89,36 @@
     "stdout": "nonempty\n"
   },
   {
+    "name": "failed-lines-command-skips-body",
+    "source": "for l in lines $(printf line; return 7) { echo \"$l\" }",
+    "status": 7
+  },
+  {
+    "name": "group-needs-statement-boundary",
+    "source": "(echo first)echo second",
+    "error": "Parse"
+  },
+  {
+    "name": "switch-arm-needs-statement-boundary",
+    "source": "switch (x) { case x: (echo first)echo second }",
+    "error": "Parse"
+  },
+  {
+    "name": "compound-statement-boundaries",
+    "source": "(echo first); (echo second)\ntry { false }\ncatch { echo caught }\necho done",
+    "stdout": "first\nsecond\ncaught\ndone\n"
+  },
+  {
+    "name": "comparison-integer-float-and-byte-order",
+    "source": "if ' +09007199254740993 ' > '9007199254740992' { echo integer }\nif ' -.5e+1 ' == -5 { echo float }\nif '1e999' < '2' { echo nonfinite-lexical }\nif ' z' < 'a' && 'ä' > 'z' { echo untrimmed-utf8 }",
+    "stdout": "integer\nfloat\nnonfinite-lexical\nuntrimmed-utf8\n"
+  },
+  {
+    "name": "orphan-break",
+    "source": "break",
+    "error": "Parse"
+  },
+  {
     "name": "vael-runtime-variable-readonly",
     "source": "echo ${VAEL_OS:=override}",
     "error": "ReadOnlyVariable"

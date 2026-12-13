@@ -56,8 +56,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 **Use control flow, data, and runtime facts.** `.vrun` supports conditionals, `try`/`catch`, switch
 arms, `for` and `while` loops, positional arguments, checked integer arithmetic, and read-only
 `$VAEL_OS`, `$VAEL_ARCH`, `$VAEL_OS_FAMILY`, `$VAEL_EXE_SUFFIX`, and `$VAEL_PATH_SEP`. The
-[language specification](docs/vrun-spec.md) defines grammar, limits, redirections, and utility
-profiles. This is not POSIX shell; functions, modules, and a REPL are not provided.
+[language specification](https://github.com/neotales/rs-exec/blob/dev/exec-script/docs/vrun-spec.md)
+defines grammar, limits, redirections, and utility profiles. This is not POSIX shell; functions,
+modules, and a REPL are not provided.
+
+Each run defaults to at most 100,000 loop-body entries and five minutes of elapsed time. Configure
+those limits with `Runner::max_loop_iterations` and `Runner::timeout`. Diagnostic logging inherited
+from the process-wide `neotales-exec` logger is opt-in via `Runner::inherit_exec_logger(true)`.
+`ScriptOutput` exposes per-stream truncation metadata with `stdout_truncated()` and
+`stderr_truncated()`.
 
 **Use portable fallback utilities when a command is absent.** An installed executable on the
 effective `PATH` takes precedence. Fallbacks include `echo`, `print`, `printf`, `cat`, `which`,

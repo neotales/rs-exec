@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -18,16 +19,17 @@ use neotales_exec::{Command, ResolveError};
 
 use crate::Error;
 use crate::ast::{
-    CommandExpr, CompareOp, Condition, ForExpr, ForSource, IfExpr, List, ListOp, Node, Pipeline,
-    Redirect, Script, SwitchExpr, TestOp, TryExpr, WhileExpr, Word, WordPart,
+    Block, CommandExpr, CompareOp, Condition, ForExpr, ForSource, IfExpr, List, ListOp, Node,
+    Pipeline, Redirect, Script, SwitchExpr, TestOp, TryExpr, WhileExpr, Word, WordPart,
 };
 use crate::builtins::{is_fallback_builtin, run_fallback};
 use crate::path::{executable_test, glob_paths, resolve_command};
-use crate::transport::{INTERMEDIATE_LIMIT, Input, Limits, Routes, Sink, io_error, read_bounded};
+use crate::transport::{
+    INTERMEDIATE_LIMIT, Input, Limits, Reservation, Routes, Sink, io_error, read_bounded,
+};
 
 /// File extension recognized by default.
 pub const DEFAULT_EXTENSION: &str = ".vrun";
-const MAX_STAGE_COUNT: usize = 64;
 const KEY_NAME: &str = "vrun";
 type Env = BTreeMap<String, String>;
 
@@ -41,6 +43,10 @@ pub struct ScriptOutput {
     pub stdout: Vec<u8>,
     /// Captured standard error; empty when inheriting standard streams.
     pub stderr: Vec<u8>,
+    /// Whether bytes from the final stdout capture were discarded due to the output limit.
+    pub stdout_truncated: bool,
+    /// Whether bytes from the final stderr capture were discarded due to the output limit.
+    pub stderr_truncated: bool,
     /// Final script environment, without the read-only runtime variables.
     pub env: BTreeMap<String, String>,
 }
@@ -51,12 +57,26 @@ impl fmt::Debug for ScriptOutput {
             .field("code", &self.code)
             .field("stdout_bytes", &self.stdout.len())
             .field("stderr_bytes", &self.stderr.len())
+            .field("stdout_truncated", &self.stdout_truncated)
+            .field("stderr_truncated", &self.stderr_truncated)
             .field("env_count", &self.env.len())
             .finish_non_exhaustive()
     }
 }
 
 impl ScriptOutput {
+    /// Whether the final stdout capture exceeded the configured byte limit.
+    #[must_use]
+    pub const fn stdout_truncated(&self) -> bool {
+        self.stdout_truncated
+    }
+
+    /// Whether the final stderr capture exceeded the configured byte limit.
+    #[must_use]
+    pub const fn stderr_truncated(&self) -> bool {
+        self.stderr_truncated
+    }
+
     /// Whether the script finished with status `0`.
     #[must_use]
     pub fn is_ok(&self) -> bool {
@@ -96,6 +116,7 @@ pub struct Runner {
     args: Vec<String>,
     extension: String,
     fail_fast: bool,
+    inherit_exec_logger: bool,
     max_output_bytes: Option<usize>,
     max_loop_iterations: usize,
     timeout: Option<Duration>,
@@ -108,6 +129,7 @@ impl fmt::Debug for Runner {
             .field("arg_count", &self.args.len())
             .field("env_count", &self.env.len())
             .field("fail_fast", &self.fail_fast)
+            .field("inherit_exec_logger", &self.inherit_exec_logger)
             .field("max_output_bytes", &self.max_output_bytes)
             .field("max_loop_iterations", &self.max_loop_iterations)
             .field("timeout", &self.timeout)
@@ -128,13 +150,17 @@ impl Runner {
         let env = std::env::vars_os()
             .filter_map(|(key, val)| Some((key.into_string().ok()?, val.into_string().ok()?)))
             .filter(|(key, _)| runtime_variable(key).is_none())
-            .collect();
+            .fold(Env::new(), |mut env, (key, value)| {
+                env_insert(&mut env, key, value);
+                env
+            });
         Self {
             env,
             cwd: None,
             args: Vec::new(),
             extension: DEFAULT_EXTENSION.to_owned(),
             fail_fast: false,
+            inherit_exec_logger: false,
             max_output_bytes: None,
             max_loop_iterations: 100_000,
             timeout: Some(Duration::from_secs(300)),
@@ -226,8 +252,19 @@ impl Runner {
         self
     }
 
+    /// Lets child commands invoke process-wide `neotales_exec` loggers (off by default).
+    ///
+    /// These hooks receive raw expanded arguments, executable paths and working directories.
+    /// Opt in only if the application's hooks can be trusted with those values.
+    #[must_use]
+    pub const fn inherit_exec_logger(mut self, enabled: bool) -> Self {
+        self.inherit_exec_logger = enabled;
+        self
+    }
+
     /// Retains at most `limit` bytes per final capture stream. Does not limit pipes,
-    /// redirected output, or substitution transport.
+    /// redirected output, or substitution transport. See [`ScriptOutput::stdout_truncated`]
+    /// and [`ScriptOutput::stderr_truncated`] for whether any bytes were discarded.
     #[must_use]
     pub const fn max_output_bytes(mut self, limit: usize) -> Self {
         self.max_output_bytes = Some(limit);
@@ -270,6 +307,9 @@ impl Runner {
     }
 
     /// Parses and runs inline source, inheriting the unredirected standard streams.
+    ///
+    /// Fallback utilities cannot read inherited stdin with a deadline in force. Redirect
+    /// their input or use [`Self::no_timeout`] when blocking reads are acceptable.
     ///
     /// # Errors
     /// Returns parse or execution errors, including budget exhaustion.
@@ -370,8 +410,10 @@ impl Runner {
         if !cwd.is_dir() {
             return Err(builtin_error("cwd", "working directory is not a directory"));
         }
-        let mut env = self.env.clone();
-        env_insert(&mut env, "PWD".into(), cwd.to_string_lossy().into_owned());
+        let env_bytes = self.env.iter().fold(0usize, |size, (key, value)| {
+            size.saturating_add(entry_bytes(key, value))
+        });
+        let env_bytes = limits.reserve_environment(env_bytes)?;
         let (input, out, err) = if capture {
             (
                 Input::Null,
@@ -382,7 +424,10 @@ impl Runner {
             (Input::Inherit, Sink::Stdout, Sink::Stderr)
         };
         let mut state = State {
-            env: RefCell::new(Arc::new(env)),
+            env: RefCell::new(Arc::new(LiveEnv {
+                entries: self.env.clone(),
+                bytes: env_bytes,
+            })),
             cwd,
             dir_stack: Vec::new(),
             old_cwd: None,
@@ -390,17 +435,28 @@ impl Runner {
             routes: Routes { input, out, err },
             limits,
             fail_fast: self.fail_fast,
+            inherit_exec_logger: self.inherit_exec_logger,
             policy: StopPolicy::Normal,
             flow: Flow::None,
             last_subst: Cell::new(None),
         };
-        state.set_code(0);
-        let code = state.run_script(script)?;
+        state.set_env("PWD".into(), Some(state.cwd.to_string_lossy().into_owned()))?;
+        state.set_code(0)?;
+        let code = state.run_block(script.block())?;
+        let stdout = state.routes.out.take()?;
+        let stderr = state.routes.err.take()?;
+        let env = state.env.into_inner();
+        let env = match Arc::try_unwrap(env) {
+            Ok(env) => env.entries,
+            Err(env) => env.entries.clone(),
+        };
         Ok(ScriptOutput {
             code,
-            stdout: state.routes.out.take()?,
-            stderr: state.routes.err.take()?,
-            env: Arc::unwrap_or_clone(state.env.into_inner()),
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
+            stdout_truncated: stdout.truncated,
+            stderr_truncated: stderr.truncated,
+            env,
         })
     }
 }
@@ -421,7 +477,7 @@ enum Flow {
 }
 
 struct State<'a> {
-    env: RefCell<Arc<Env>>,
+    env: RefCell<Arc<LiveEnv>>,
     cwd: PathBuf,
     dir_stack: Vec<PathBuf>,
     old_cwd: Option<PathBuf>,
@@ -429,9 +485,70 @@ struct State<'a> {
     routes: Routes,
     limits: Arc<Limits>,
     fail_fast: bool,
+    inherit_exec_logger: bool,
     policy: StopPolicy,
     flow: Flow,
     last_subst: Cell<Option<i32>>,
+}
+
+struct LiveEnv {
+    entries: Env,
+    bytes: Reservation,
+}
+
+impl Deref for LiveEnv {
+    type Target = Env;
+
+    fn deref(&self) -> &Env {
+        &self.entries
+    }
+}
+
+impl LiveEnv {
+    fn write(
+        env: &mut Arc<Self>,
+        limits: &Limits,
+        key: String,
+        value: Option<String>,
+    ) -> Result<(), Error> {
+        let old = env_get(env, &key).map(String::as_str);
+        if old == value.as_deref() && (old.is_none() || env.contains_key(&key)) {
+            return Ok(());
+        }
+        let previous = old.map_or(0, |value| entry_bytes(&key, value));
+        let next = value.as_deref().map_or(0, |value| entry_bytes(&key, value));
+        let new_size = (env.bytes.count() - previous).saturating_add(next);
+
+        if let Some(env) = Arc::get_mut(env) {
+            let old_size = env.bytes.count();
+            if new_size > old_size && !env.bytes.resize(new_size) {
+                return Err(Error::EnvironmentLimit);
+            }
+            replace_binding(&mut env.entries, key, value);
+            if new_size < old_size {
+                env.bytes.resize(new_size);
+            }
+        } else {
+            // Reserve before cloning. Drop the replaced value from the clone by not
+            // copying it in the first place; the old snapshot stays charged separately.
+            let bytes = limits.reserve_environment(new_size)?;
+            let mut entries: Env = env
+                .iter()
+                .filter(|(name, _)| !names_equal(name, &key))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            if let Some(value) = value {
+                entries.insert(key, value);
+            }
+            *env = Arc::new(Self { entries, bytes });
+        }
+        Ok(())
+    }
+}
+
+struct SavedBinding {
+    value: String,
+    _bytes: Reservation,
 }
 
 impl State<'_> {
@@ -445,23 +562,46 @@ impl State<'_> {
             routes,
             limits: Arc::clone(&self.limits),
             fail_fast: self.fail_fast,
+            inherit_exec_logger: self.inherit_exec_logger,
             policy: self.policy,
             flow: Flow::None,
             last_subst: Cell::new(None),
         }
     }
 
-    fn set_code(&self, code: i32) {
-        self.update_env(|env| env_insert(env, "EXIT_CODE".into(), code.to_string()));
-    }
-
-    fn update_env<T>(&self, f: impl FnOnce(&mut Env) -> T) -> T {
-        f(Arc::make_mut(&mut self.env.borrow_mut()))
+    fn set_code(&self, code: i32) -> Result<(), Error> {
+        self.set_env("EXIT_CODE".into(), Some(code.to_string()))
     }
 
     fn set_env(&self, key: String, val: Option<String>) -> Result<(), Error> {
         validate_key(&key)?;
-        self.update_env(|env| write_env(env, key, val))
+        validate_value(val.as_deref())?;
+        LiveEnv::write(&mut self.env.borrow_mut(), &self.limits, key, val)
+    }
+
+    fn save_binding(&self, key: &str) -> Result<Option<SavedBinding>, Error> {
+        env_get(&self.env.borrow(), key)
+            .map(|value| {
+                Ok(SavedBinding {
+                    _bytes: self.limits.reserve_environment(entry_bytes(key, value))?,
+                    value: value.clone(),
+                })
+            })
+            .transpose()
+    }
+
+    fn restore_binding<T>(
+        &self,
+        key: String,
+        saved: Option<SavedBinding>,
+        result: Result<T, Error>,
+    ) -> Result<T, Error> {
+        let value = saved.map(|saved| saved.value);
+        let restored = self.set_env(key, value);
+        match result {
+            Err(err) => Err(err),
+            Ok(value) => restored.map(|()| value),
+        }
     }
 
     fn stops_on(&self, code: i32) -> bool {
@@ -473,9 +613,9 @@ impl State<'_> {
             }
     }
 
-    fn run_script(&mut self, script: &Script) -> Result<i32, Error> {
+    fn run_block(&mut self, script: &Block) -> Result<i32, Error> {
         let mut code = 0;
-        for list in &script.statements {
+        for list in script.statements() {
             self.limits.check()?;
             code = self.run_list(list)?;
             if self.flow != Flow::None || self.stops_on(code) {
@@ -488,14 +628,14 @@ impl State<'_> {
 
     fn run_list(&mut self, list: &List) -> Result<i32, Error> {
         let mut code = self.run_pipeline(&list.first)?;
-        self.set_code(code);
+        self.set_code(code)?;
         for (op, pipeline) in &list.rest {
             if self.flow != Flow::None {
                 break;
             }
             if (code == 0) == (*op == ListOp::And) {
                 code = self.run_pipeline(pipeline)?;
-                self.set_code(code);
+                self.set_code(code)?;
             }
         }
         Ok(code)
@@ -516,9 +656,7 @@ impl State<'_> {
     }
 
     fn run_stages(&self, stages: &[Node]) -> Result<i32, Error> {
-        if stages.len() > MAX_STAGE_COUNT {
-            return Err(builtin_error("pipeline", "too many stages"));
-        }
+        let _workers = self.limits.reserve_workers(stages.len())?;
         thread::scope(|scope| {
             let mut jobs = Vec::with_capacity(stages.len());
             let mut input = self.routes.input.clone();
@@ -555,9 +693,7 @@ impl State<'_> {
                 let result = job
                     .join()
                     .unwrap_or_else(|_| Err(io_error(io::Error::other("pipeline stage failed"))));
-                if last.is_ok() {
-                    last = result;
-                }
+                last = prefer_failure(last, result);
             }
             last
         })
@@ -569,7 +705,7 @@ impl State<'_> {
             Node::Command(expr) => self.run_command(expr),
             Node::Group { script, redirects } => {
                 let routes = self.open_routes(redirects)?;
-                self.fork(routes).run_script(script)
+                self.fork(routes).run_block(script)
             }
             Node::If(expr) => self.with_routes(&expr.redirects, |state| state.run_if(expr)),
             Node::Try(expr) => self.with_routes(&expr.redirects, |state| state.run_try(expr)),
@@ -609,17 +745,17 @@ impl State<'_> {
                 return Ok(code);
             }
             if matched {
-                return self.run_script(&branch.body);
+                return self.run_block(&branch.body);
             }
         }
         expr.else_branch
             .as_ref()
-            .map_or(Ok(0), |body| self.run_script(body))
+            .map_or(Ok(0), |body| self.run_block(body))
     }
 
     fn run_try(&mut self, expr: &TryExpr) -> Result<i32, Error> {
         let saved = std::mem::replace(&mut self.policy, StopPolicy::Trap);
-        let result = self.run_script(&expr.body);
+        let result = self.run_block(&expr.body);
         self.policy = saved;
         let code = result?;
         if code == 0 || self.flow != Flow::None {
@@ -628,7 +764,7 @@ impl State<'_> {
         expr.catches
             .iter()
             .find(|arm| arm.codes.is_empty() || arm.codes.contains(&code))
-            .map_or(Ok(code), |arm| self.run_script(&arm.body))
+            .map_or(Ok(code), |arm| self.run_block(&arm.body))
     }
 
     fn run_switch(&mut self, expr: &SwitchExpr) -> Result<i32, Error> {
@@ -648,7 +784,7 @@ impl State<'_> {
         let Some(first) = first else { return Ok(0) };
         let mut code = 0;
         for arm in &expr.arms[first..] {
-            code = self.run_script(&arm.body)?;
+            code = self.run_block(&arm.body)?;
             if self.flow == Flow::Break {
                 self.flow = Flow::None;
                 break;
@@ -662,10 +798,9 @@ impl State<'_> {
 
     fn run_for(&mut self, expr: &ForExpr) -> Result<i32, Error> {
         validate_key(&expr.name)?;
-        let old = env_get(&self.env.borrow(), &expr.name).cloned();
+        let old = self.save_binding(&expr.name)?;
         let result = self.run_for_source(expr);
-        self.set_env(expr.name.clone(), old)?;
-        result
+        self.restore_binding(expr.name.clone(), old, result)
     }
 
     fn run_for_source(&mut self, expr: &ForExpr) -> Result<i32, Error> {
@@ -686,7 +821,10 @@ impl State<'_> {
                 }
             }
             ForSource::LinesCommand(script) => {
-                let bytes = self.substitute(script, &self.routes)?.1;
+                let (code, bytes) = self.substitute(script, &self.routes)?;
+                if code != 0 {
+                    return Ok(code);
+                }
                 self.for_items(expr, split_lines(&bytes))
             }
             ForSource::LinesFile(word) => {
@@ -715,7 +853,7 @@ impl State<'_> {
         for value in items {
             self.limits.enter_loop()?;
             self.set_env(expr.name.clone(), Some(value))?;
-            code = self.run_script(&expr.body)?;
+            code = self.run_block(&expr.body)?;
             if !self.loop_next(code) {
                 break;
             }
@@ -734,7 +872,7 @@ impl State<'_> {
                 return Ok(last);
             }
             self.limits.enter_loop()?;
-            last = self.run_script(&expr.body)?;
+            last = self.run_block(&expr.body)?;
             if !self.loop_next(last) {
                 return Ok(last);
             }
@@ -800,7 +938,7 @@ impl State<'_> {
             }
             Condition::Command(pipeline) => {
                 let code = self.run_pipeline(pipeline)?;
-                self.set_code(code);
+                self.set_code(code)?;
                 return Ok((code == 0, code));
             }
         };
@@ -907,7 +1045,7 @@ impl State<'_> {
             for word in &expr.words[..prefix] {
                 let (key, value) = self.assignment(word, &routes)?;
                 if local {
-                    restore.push((key.clone(), env_get(&self.env.borrow(), &key).cloned()));
+                    restore.push((key.clone(), self.save_binding(&key)?));
                 }
                 self.set_env(key, value)?;
             }
@@ -958,13 +1096,12 @@ impl State<'_> {
                 Err(err) => Err(neotales_exec::Error::Lookup(err).into()),
             }
         })();
-        for (key, val) in restore.into_iter().rev() {
-            // Invalid bindings were never installed.
-            if validate_key(&key).is_ok() {
-                self.set_env(key, val)?;
-            }
-        }
-        result
+        restore
+            .into_iter()
+            .rev()
+            .fold(result, |result, (key, saved)| {
+                self.restore_binding(key, saved, result)
+            })
     }
 
     fn run_external(
@@ -973,34 +1110,39 @@ impl State<'_> {
         args: impl Iterator<Item = String>,
         routes: &Routes,
     ) -> Result<i32, Error> {
+        let _child_env = self
+            .limits
+            .reserve_environment(self.env.borrow().bytes.count())?;
+        let (stdin, writer) = routes.input.stdio(&self.limits)?;
         let mut command = Command::new_owned(path.into_os_string())
             .ignore_defaults()
+            .inherit_exec_logger(self.inherit_exec_logger)
             .env_clear()
             .envs(self.env.borrow().iter())
             .current_dir(&self.cwd)
             .args_owned(args.map(Into::into))
-            .stdin(routes.input.stdio(&self.limits)?);
+            .stdin(stdin);
         let out_policy = routes.out.capture_policy();
         let err_policy = routes.err.capture_policy();
         // The core supervisor has one capture policy per process. When the two
         // descriptors are duplicated or have different policies, use a separate
         // drainer for the exceptional sink to retain descriptor order and limits.
         let merged = routes.out.same_capture(&routes.err);
-        let mut drains = Vec::new();
+        let mut drain = None;
         if merged {
-            let (writer, drain) = capture_pipe(routes.out.clone(), &self.limits)?;
+            let (pipe, worker) = routes.out.capture_pipe(&self.limits)?;
             command = command
-                .stdout(writer.try_clone().map_err(io_error)?)
-                .stderr(writer);
-            drains.push(drain);
+                .stdout(pipe.try_clone().map_err(io_error)?)
+                .stderr(pipe);
+            drain = Some(worker);
         } else {
             command = command.stdout(stdout_stdio(&routes.out)?);
             if matches!(routes.err, Sink::Stdout) {
                 command = command.stderr(routes.err.stdio()?);
             } else if out_policy.is_some() && err_policy.is_some() && out_policy != err_policy {
-                let (writer, drain) = capture_pipe(routes.err.clone(), &self.limits)?;
-                command = command.stderr(writer);
-                drains.push(drain);
+                let (pipe, worker) = routes.err.capture_pipe(&self.limits)?;
+                command = command.stderr(pipe);
+                drain = Some(worker);
             } else {
                 command = command.stderr(routes.err.stdio()?);
             }
@@ -1011,25 +1153,32 @@ impl State<'_> {
         if let Some(timeout) = self.limits.remaining()? {
             command = command.timeout(timeout);
         }
-        let output = command.output();
-        let mut drain_failure = None;
-        for drain in drains {
-            if let Err(err) = wait_drain(&drain, &self.limits) {
-                drain_failure = Some(err);
-            }
-        }
-        if let Some(err) = drain_failure {
-            return Err(err);
-        }
+        let output = command.output().map_err(Error::from);
+        let written = writer.map_or(Ok(()), |worker| worker.finish(true));
+        let drained = drain.map_or(Ok(()), |worker| worker.finish(output.is_err()));
+        // A drain reaching the deadline (or hitting its own byte cap) must not hide
+        // an incomplete OS process cleanup.
+        let output = if output.as_ref().is_err_and(cleanup_incomplete) {
+            output
+        } else {
+            drained.and(written)?;
+            output
+        };
         match output {
             Ok(output) => {
-                routes.out.write(&output.stdout)?;
-                routes.err.write(&output.stderr)?;
+                routes
+                    .out
+                    .write_captured(&output.stdout, output.stdout_truncated)?;
+                routes
+                    .err
+                    .write_captured(&output.stderr, output.stderr_truncated)?;
                 Ok(output.code)
             }
-            Err(neotales_exec::Error::TimedOut { .. }) => Err(Error::Timeout),
-            Err(neotales_exec::Error::OutputTooLarge { .. }) => Err(Error::IntermediateLimit),
-            Err(neotales_exec::Error::Terminated { status, .. })
+            Err(Error::Exec(neotales_exec::Error::TimedOut { .. })) => Err(Error::Timeout),
+            Err(Error::Exec(neotales_exec::Error::OutputTooLarge { .. })) => {
+                Err(Error::IntermediateLimit)
+            }
+            Err(Error::Exec(neotales_exec::Error::Terminated { status, .. }))
                 if matches!(routes.out, Sink::Pipe(_)) =>
             {
                 #[cfg(unix)]
@@ -1041,12 +1190,12 @@ impl State<'_> {
                 let code = status.code().unwrap_or(1);
                 Ok(code)
             }
-            Err(neotales_exec::Error::Spawn { ref source, .. })
+            Err(Error::Exec(neotales_exec::Error::Spawn { ref source, .. }))
                 if could_not_start(source).is_some() =>
             {
                 start_failure(could_not_start(source).unwrap_or(126), routes)
             }
-            Err(err) => Err(err.into()),
+            Err(err) => Err(err),
         }
     }
 
@@ -1171,13 +1320,11 @@ impl State<'_> {
             self.dir_stack.push(self.cwd.clone());
         }
         let previous = std::mem::replace(&mut self.cwd, next);
-        let env = Arc::make_mut(self.env.get_mut());
-        env_insert(
-            env,
+        self.set_env(
             "OLDPWD".into(),
-            previous.to_string_lossy().into_owned(),
-        );
-        env_insert(env, "PWD".into(), self.cwd.to_string_lossy().into_owned());
+            Some(previous.to_string_lossy().into_owned()),
+        )?;
+        self.set_env("PWD".into(), Some(self.cwd.to_string_lossy().into_owned()))?;
         self.old_cwd = Some(previous);
         if name != "cd" || use_previous {
             let mut text = self.cwd.to_string_lossy().into_owned();
@@ -1378,14 +1525,14 @@ impl State<'_> {
         })
     }
 
-    fn substitute(&self, script: &Script, routes: &Routes) -> Result<(i32, Vec<u8>), Error> {
+    fn substitute(&self, script: &Block, routes: &Routes) -> Result<(i32, Vec<u8>), Error> {
         let mut sub = self.fork(Routes {
             input: routes.input.clone(),
             out: Sink::capture(Some(INTERMEDIATE_LIMIT), true),
             err: routes.err.clone(),
         });
-        let code = sub.run_script(script)?;
-        Ok((code, sub.routes.out.take()?))
+        let code = sub.run_block(script)?;
+        Ok((code, sub.routes.out.take()?.bytes))
     }
 }
 
@@ -1408,43 +1555,22 @@ fn stdout_stdio(sink: &Sink) -> Result<Stdio, Error> {
     }
 }
 
-fn capture_pipe(
-    sink: Sink,
-    limits: &Arc<Limits>,
-) -> Result<(io::PipeWriter, mpsc::Receiver<Result<(), Error>>), Error> {
-    let (mut reader, writer) = io::pipe().map_err(io_error)?;
-    let (sender, receiver) = mpsc::channel();
-    let limits = Arc::clone(limits);
-    thread::Builder::new()
-        .spawn(move || {
-            let result = (|| {
-                let mut buf = [0; 8192];
-                loop {
-                    match crate::transport::read_pipe(&mut reader, &mut buf, &limits) {
-                        Ok(0) => return Ok(()),
-                        Ok(n) => sink.write(&buf[..n])?,
-                        Err(err) => return Err(err),
-                    }
-                }
-            })();
-            let _ = sender.send(result);
-        })
-        .map_err(io_error)?;
-    Ok((writer, receiver))
+fn prefer_failure<T>(earlier: Result<T, Error>, later: Result<T, Error>) -> Result<T, Error> {
+    if earlier.is_ok()
+        || (!earlier.as_ref().is_err_and(cleanup_incomplete)
+            && later.as_ref().is_err_and(cleanup_incomplete))
+    {
+        later
+    } else {
+        earlier
+    }
 }
 
-fn wait_drain(drain: &mpsc::Receiver<Result<(), Error>>, limits: &Limits) -> Result<(), Error> {
-    match limits.remaining()? {
-        Some(remaining) => drain.recv_timeout(remaining).map_err(|err| match err {
-            mpsc::RecvTimeoutError::Timeout => Error::Timeout,
-            mpsc::RecvTimeoutError::Disconnected => {
-                io_error(io::Error::other("capture worker stopped"))
-            }
-        })?,
-        None => drain
-            .recv()
-            .map_err(|_| io_error(io::Error::other("capture worker stopped")))?,
-    }
+fn cleanup_incomplete(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Exec(neotales_exec::Error::CleanupIncomplete { .. })
+    )
 }
 
 fn start_failure(code: i32, routes: &Routes) -> Result<i32, Error> {
@@ -1482,15 +1608,28 @@ fn validate_key(key: &str) -> Result<(), Error> {
 
 fn write_env(env: &mut Env, key: String, value: Option<String>) -> Result<(), Error> {
     validate_key(&key)?;
+    validate_value(value.as_deref())?;
+    replace_binding(env, key, value);
+    Ok(())
+}
+
+fn validate_value(value: Option<&str>) -> Result<(), Error> {
+    if value.is_some_and(|value| value.contains('\0')) {
+        return Err(Error::Env("invalid environment value".into()));
+    }
+    Ok(())
+}
+
+fn replace_binding(env: &mut Env, key: String, value: Option<String>) {
     if let Some(value) = value {
-        if value.contains('\0') {
-            return Err(Error::Env("invalid environment value".into()));
-        }
         env_insert(env, key, value);
     } else {
         env_remove(env, &key);
     }
-    Ok(())
+}
+
+fn entry_bytes(key: &str, value: &str) -> usize {
+    key.len().saturating_add(value.len()).saturating_add(2)
 }
 
 fn names_equal(left: &str, right: &str) -> bool {
@@ -1640,4 +1779,29 @@ fn split_lines(bytes: &[u8]) -> impl Iterator<Item = String> {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)).into_owned()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Inject the supervisor error to exercise ordering without relying on an OS kill failure.
+    #[test]
+    fn draining_stage_failures_preserves_incomplete_cleanup() {
+        let incomplete = || {
+            Error::Exec(neotales_exec::Error::CleanupIncomplete {
+                cause: Box::new(neotales_exec::Error::EmptyCommand),
+            })
+        };
+        for (earlier, later) in [
+            (incomplete(), Error::Timeout),
+            (Error::Timeout, incomplete()),
+        ] {
+            assert!(
+                prefer_failure::<()>(Err(earlier), Err(later))
+                    .as_ref()
+                    .is_err_and(cleanup_incomplete)
+            );
+        }
+    }
 }

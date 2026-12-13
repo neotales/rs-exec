@@ -29,7 +29,7 @@ fn parses_quotes_comments_continuations_and_errors() {
         "#,
     )
     .expect("parses");
-    assert_eq!(script.statements.len(), 2);
+    assert_eq!(script.statements().len(), 2);
 
     let err = Script::parse("echo 'unterminated").expect_err("unterminated single quote");
     assert!(matches!(err, Error::Parse { line: 1, .. }));
@@ -269,7 +269,7 @@ fn script_extension_defaults_to_vrun_and_can_be_overridden() {
 }
 
 #[test]
-fn global_exec_logger_observes_vrun_commands_until_detached() {
+fn global_exec_logger_only_observes_vrun_commands_after_opt_in() {
     let Some(echo) = which("echo") else { return };
     let _guard = LOG_LOCK.lock().expect("lock");
     let count = Arc::new(AtomicUsize::new(0));
@@ -284,12 +284,20 @@ fn global_exec_logger_observes_vrun_commands_until_detached() {
     Runner::new()
         .output("echo vrun-logger-probe")
         .expect("first run");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    let runner = Runner::new().inherit_exec_logger(true);
+    runner
+        .output("(echo \"$1\")")
+        .expect("empty argument does not match");
+    let runner = runner.arg("vrun-logger-probe");
+    runner
+        .output("(echo \"$1\")")
+        .expect("opt-in applies in a nested scope");
     assert_eq!(count.load(Ordering::SeqCst), 1);
 
     handle.detach();
-    Runner::new()
-        .output("echo vrun-logger-probe")
-        .expect("second run");
+    runner.output("echo \"$1\"").expect("run after detach");
     assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 

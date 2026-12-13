@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use crate::ast::{
-    CatchArm, CommandExpr, CompareOp, Condition, ForExpr, ForSource, IfBranch, IfExpr, List,
-    ListOp, MAX_NESTING_DEPTH, Node, Pipeline, Redirect, Script, SwitchArm, SwitchExpr, TestOp,
-    TryExpr, WhileExpr, Word, WordPart,
+    Block, CatchArm, CommandExpr, CompareOp, Condition, ForExpr, ForSource, IfBranch, IfExpr, List,
+    ListOp, MAX_NESTING_DEPTH, Node, Pipeline, Redirect, SwitchArm, SwitchExpr, TestOp, TryExpr,
+    WhileExpr, Word, WordPart,
 };
 use crate::error::Error;
 use crate::lexer::{Token, TokenKind};
@@ -15,9 +15,10 @@ enum StopAt {
     Eof,
     RParen,
     RBrace,
+    SwitchArm,
 }
 
-pub(crate) fn parse_tokens_with_depth(tokens: Vec<Token>, depth: usize) -> Result<Script, Error> {
+pub(crate) fn parse_tokens_with_depth(tokens: Vec<Token>, depth: usize) -> Result<Block, Error> {
     if depth > MAX_NESTING_DEPTH {
         return Err(Error::Parse {
             line: 1,
@@ -59,7 +60,7 @@ pub(crate) fn parse_tokens_with_depth(tokens: Vec<Token>, depth: usize) -> Resul
             message: format!("unexpected token {}", describe_token(&token.kind)),
         });
     }
-    Ok(script)
+    Ok(Block::new(script))
 }
 
 struct Parser<'a> {
@@ -139,11 +140,11 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn parse_script(&mut self, stop: StopAt) -> Result<Script, Error> {
+    fn parse_script(&mut self, stop: StopAt) -> Result<Vec<List>, Error> {
         let mut statements = Vec::new();
-
+        self.skip_separators();
+        let mut separated = true;
         loop {
-            self.skip_separators();
             match self.peek() {
                 None => break,
                 Some(tok) if tok.kind == TokenKind::RParen => {
@@ -157,7 +158,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 Some(tok) if tok.kind == TokenKind::RBrace => {
-                    if stop == StopAt::RBrace {
+                    if matches!(stop, StopAt::RBrace | StopAt::SwitchArm) {
                         break;
                     }
                     return Err(Error::Parse {
@@ -166,13 +167,29 @@ impl<'a> Parser<'a> {
                         message: "unexpected '}'".to_owned(),
                     });
                 }
+                Some(tok)
+                    if stop == StopAt::SwitchArm
+                        && matches!(token_keyword_trimmed(tok), Some("case" | "default")) =>
+                {
+                    break;
+                }
+                Some(tok) if !separated => {
+                    return Err(Error::Parse {
+                        line: tok.line,
+                        column: tok.column,
+                        message: "expected ';' or newline between statements".to_owned(),
+                    });
+                }
                 _ => {
                     statements.push(self.parse_list()?);
+                    let end = self.pos;
+                    self.skip_separators();
+                    separated = self.pos != end;
                 }
             }
         }
 
-        Ok(Script { statements })
+        Ok(statements)
     }
 
     fn parse_list(&mut self) -> Result<List, Error> {
@@ -295,7 +312,7 @@ impl<'a> Parser<'a> {
         }
         self.advance();
 
-        if script.statements.is_empty() {
+        if script.is_empty() {
             return Err(Error::Parse {
                 line: open_line,
                 column: open_col,
@@ -304,7 +321,10 @@ impl<'a> Parser<'a> {
         }
 
         let redirects = self.parse_trailing_redirects()?;
-        Ok(Node::Group { script, redirects })
+        Ok(Node::Group {
+            script: Block::new(script),
+            redirects,
+        })
     }
 
     fn parse_if(&mut self) -> Result<Node, Error> {
@@ -361,7 +381,7 @@ impl<'a> Parser<'a> {
         let try_tok = self.advance().expect("checked try keyword");
         self.enter_nesting(try_tok.line, try_tok.column)?;
         let body = self.parse_brace_block(try_tok.line, try_tok.column)?;
-        if body.statements.is_empty() {
+        if body.statements().is_empty() {
             return Err(Error::Parse {
                 line: try_tok.line,
                 column: try_tok.column,
@@ -373,14 +393,11 @@ impl<'a> Parser<'a> {
         let mut seen_codes: BTreeSet<i32> = BTreeSet::new();
         let mut bare_seen = false;
 
-        loop {
+        while self
+            .peek_after_newlines()
+            .is_some_and(|tok| token_is_keyword(tok, "catch"))
+        {
             self.skip_newlines();
-            let Some(next_tok) = self.peek() else {
-                break;
-            };
-            if !token_is_keyword(next_tok, "catch") {
-                break;
-            }
             let catch_tok = self.advance().expect("checked catch keyword");
             if bare_seen {
                 return Err(Error::Parse {
@@ -472,7 +489,7 @@ impl<'a> Parser<'a> {
         }
 
         let body = self.parse_brace_block(catch_tok.line, catch_tok.column)?;
-        if body.statements.is_empty() {
+        if body.statements().is_empty() {
             return Err(Error::Parse {
                 line: catch_tok.line,
                 column: catch_tok.column,
@@ -791,7 +808,7 @@ impl<'a> Parser<'a> {
                 Ok(SwitchArm {
                     labels,
                     is_default: false,
-                    body,
+                    body: Block::new(body),
                     fallthrough,
                 })
             }
@@ -812,7 +829,7 @@ impl<'a> Parser<'a> {
                 Ok(SwitchArm {
                     labels: Vec::new(),
                     is_default: true,
-                    body,
+                    body: Block::new(body),
                     fallthrough,
                 })
             }
@@ -917,29 +934,19 @@ impl<'a> Parser<'a> {
         &mut self,
         brace_line: usize,
         brace_col: usize,
-    ) -> Result<Script, Error> {
-        let mut statements = Vec::new();
-        loop {
-            self.skip_separators();
-            let Some(tok) = self.peek() else {
-                return Err(Error::Parse {
-                    line: brace_line,
-                    column: brace_col,
-                    message: "unclosed switch '{'".to_owned(),
-                });
-            };
-            if tok.kind == TokenKind::RBrace {
-                break;
-            }
-            if matches!(token_keyword_trimmed(tok), Some("case" | "default")) {
-                break;
-            }
-            statements.push(self.parse_list()?);
+    ) -> Result<Vec<List>, Error> {
+        let statements = self.parse_script(StopAt::SwitchArm)?;
+        if self.peek().is_none() {
+            return Err(Error::Parse {
+                line: brace_line,
+                column: brace_col,
+                message: "unclosed switch '{'".to_owned(),
+            });
         }
-        Ok(Script { statements })
+        Ok(statements)
     }
 
-    fn parse_brace_block(&mut self, kw_line: usize, kw_col: usize) -> Result<Script, Error> {
+    fn parse_brace_block(&mut self, kw_line: usize, kw_col: usize) -> Result<Block, Error> {
         self.skip_newlines();
         let Some(open) = self.peek() else {
             return Err(Error::Parse {
@@ -975,7 +982,7 @@ impl<'a> Parser<'a> {
             });
         }
         self.advance();
-        Ok(body)
+        Ok(Block::new(body))
     }
 
     fn parse_condition(&mut self) -> Result<Condition, Error> {
@@ -1274,14 +1281,14 @@ impl<'a> Parser<'a> {
                         });
                     }
                     self.advance();
-                    if script.statements.is_empty() {
+                    if script.is_empty() {
                         return Err(Error::Parse {
                             line: open_line,
                             column: open_col,
                             message: "empty '< ()' process substitution".to_owned(),
                         });
                     }
-                    Ok(Redirect::StdinCommand(Box::new(script)))
+                    Ok(Redirect::StdinCommand(Box::new(Block::new(script))))
                 } else {
                     Ok(Redirect::StdinFile(self.expect_word("<")?))
                 }
@@ -1346,7 +1353,7 @@ fn preview_word(word: &Word) -> Word {
             .map(|part| match part {
                 WordPart::Literal(text) => WordPart::Literal(text.clone()),
                 WordPart::Expandable(text) => WordPart::Expandable(text.clone()),
-                WordPart::CommandSubst(_) => WordPart::CommandSubst(Script::default()),
+                WordPart::CommandSubst(_) => WordPart::CommandSubst(Block::new(Vec::new())),
                 WordPart::AllArgs => WordPart::AllArgs,
                 WordPart::Arithmetic(_) => WordPart::Literal(String::new()),
             })
@@ -1406,9 +1413,8 @@ fn is_fallthrough_word(word: &Word) -> bool {
 }
 
 /// Removes a trailing `fallthrough` statement from an arm body and reports whether it was there.
-fn take_fallthrough(body: &mut Script, line: usize, column: usize) -> Result<bool, Error> {
+fn take_fallthrough(body: &mut Vec<List>, line: usize, column: usize) -> Result<bool, Error> {
     let positions: Vec<usize> = body
-        .statements
         .iter()
         .enumerate()
         .filter(|(_, statement)| is_fallthrough_statement(statement))
@@ -1417,8 +1423,8 @@ fn take_fallthrough(body: &mut Script, line: usize, column: usize) -> Result<boo
 
     match positions.as_slice() {
         [] => Ok(false),
-        [only] if *only + 1 == body.statements.len() => {
-            body.statements.pop();
+        [only] if *only + 1 == body.len() => {
+            body.pop();
             Ok(true)
         }
         _ => Err(Error::Parse {

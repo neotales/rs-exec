@@ -28,6 +28,12 @@ pub enum Error {
     Timeout,
     /// An intermediate value, input, or capture exceeded the transport budget.
     IntermediateLimit,
+    /// Live interpreter environment entries exceeded the shared byte budget.
+    EnvironmentLimit,
+    /// The pipeline or its concurrent workers exceeded the execution budget.
+    WorkerLimit,
+    /// A fallback utility tried to read inherited standard input with a deadline in force.
+    BoundedInheritedStdin,
     /// Environment variable expansion or parsing failed.
     Env(String),
     /// An external command or pipeline failed to spawn, wait, or exited abnormally.
@@ -68,6 +74,13 @@ impl fmt::Display for Error {
             Self::IntermediateLimit => {
                 formatter.write_str("script intermediate byte limit exceeded")
             }
+            Self::EnvironmentLimit => {
+                formatter.write_str("script live environment byte limit exceeded")
+            }
+            Self::WorkerLimit => formatter.write_str("script pipeline worker limit exceeded"),
+            Self::BoundedInheritedStdin => formatter.write_str(
+                "fallback cannot read inherited stdin with a deadline; supply redirected input",
+            ),
             Self::Env(message) => write!(formatter, "environment error: {message}"),
             Self::Exec(error) => fmt::Display::fmt(error, formatter),
             Self::Io { source, .. } => write!(formatter, "I/O error ({:?})", source.kind()),

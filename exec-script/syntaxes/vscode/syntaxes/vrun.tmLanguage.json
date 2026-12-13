@@ -152,16 +152,51 @@
     "heredocs": {
       "patterns": [
         {
-          "name": "string.unquoted.heredoc.vrun",
-          "begin": "<<(?!<)\\s*([A-Za-z_][A-Za-z_0-9]*)\\b",
-          "end": "^\\1\\r?$",
+          "contentName": "string.unquoted.heredoc.vrun",
+          "begin": "(?<!<)(<<)(?!<)[ \\t]*([A-Za-z_][A-Za-z_0-9]*)(?=$|[\\s;|&<>)])([^\\n]*)\\n",
+          "end": "^\\2\\r?$",
+          "beginCaptures": {
+            "1": { "name": "keyword.operator.redirect.vrun" },
+            "2": { "name": "entity.name.tag.heredoc.vrun" },
+            "3": { "patterns": [{ "include": "#heredocHeader" }] }
+          },
           "patterns": [{ "include": "#variables" }]
         },
         {
-          "name": "string.quoted.heredoc.vrun",
-          "begin": "<<(?!<)\\s*'([^']+)'",
-          "end": "^\\1\\r?$"
+          "contentName": "string.quoted.heredoc.vrun",
+          "begin": "(?<!<)(<<)(?!<)[ \\t]*'([^'\\n]+)'([^\\n]*)\\n",
+          "end": "^\\2\\r?$",
+          "beginCaptures": {
+            "1": { "name": "keyword.operator.redirect.vrun" },
+            "2": { "name": "entity.name.tag.heredoc.vrun" },
+            "3": { "patterns": [{ "include": "#heredocHeader" }] }
+          }
+        },
+        {
+          "contentName": "string.quoted.heredoc.vrun",
+          "begin": "(?<!<)(<<)(?!<)[ \\t]*\"([^\"\\n]+)\"([^\\n]*)\\n",
+          "end": "^\\2\\r?$",
+          "beginCaptures": {
+            "1": { "name": "keyword.operator.redirect.vrun" },
+            "2": { "name": "entity.name.tag.heredoc.vrun" },
+            "3": { "patterns": [{ "include": "#heredocHeader" }] }
+          }
         }
+      ]
+    },
+    "heredocHeader": {
+      "patterns": [
+        { "include": "#comment" },
+        { "include": "#strings" },
+        { "include": "#variables" },
+        { "include": "#operators" },
+        { "include": "#keywords" },
+        { "include": "#builtins" },
+        { "include": "#fallbacks" },
+        { "include": "#booleans" },
+        { "include": "#assignment" },
+        { "include": "#tests" },
+        { "include": "#flags" }
       ]
     },
     "operators": {
@@ -202,7 +237,7 @@
     },
     "keywords": {
       "name": "keyword.control.vrun",
-      "match": "(?<=^|[\\s;|&({])(if|elseif|elif|else|exit|for|while|continue|try|catch|switch|case|default|fallthrough|break|return|set|shift)(?=$|[\\s;|&)])"
+      "match": "(?<=^|[\\s;|&({])(?:(?:default|fallthrough)(?=:)|(?:if|elseif|elif|else|exit|for|while|continue|try|catch|switch|case|default|fallthrough|break|return|set|shift)(?=$|[\\s;|&){}]))"
     },
     "builtins": {
       "name": "support.function.builtin.vrun",

@@ -7,12 +7,27 @@ use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use neotales_exec::{Command, find};
+use neotales_exec::{Command, Error, ResolveError, find};
 
-/// Resolves `name` through the registry, falling back to the bare name.
+/// Resolves `name` through the registry, falling back only when no candidate exists.
 pub(crate) fn command(name: &str, args: impl IntoIterator<Item = OsString>) -> Command {
-    let program = find(name, None).unwrap_or_else(|_| PathBuf::from(name));
-    Command::new_owned(program.into_os_string()).args_owned(args)
+    command_from_lookup(name, args, find(name, None))
+}
+
+fn command_from_lookup(
+    name: &str,
+    args: impl IntoIterator<Item = OsString>,
+    result: Result<PathBuf, Error>,
+) -> Command {
+    let command = match result {
+        Ok(program) => Command::new_owned(program.into_os_string()),
+        Err(Error::NotFound { .. } | Error::Lookup(ResolveError::Missing)) => Command::new(name),
+        Err(Error::Lookup(failure)) => Command::new(name).with_lookup_failure(failure),
+        Err(_) => Command::new(name).with_lookup_failure(ResolveError::Io(io::Error::other(
+            "executable lookup failed",
+        ))),
+    };
+    command.args_owned(args)
 }
 
 /// Disambiguates relative script filenames from interpreter options.
@@ -297,6 +312,27 @@ fn write_script_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_denial_and_io_never_fall_back_to_ambient_launch() {
+        for failure in [
+            ResolveError::Denied,
+            ResolveError::Io(io::ErrorKind::Other.into()),
+        ] {
+            let error = command_from_lookup("fixture", [], Err(Error::Lookup(failure)))
+                .output()
+                .unwrap_err();
+            assert!(matches!(error, Error::Lookup(_)));
+        }
+        let command = command_from_lookup(
+            "fixture",
+            [],
+            Err(Error::NotFound {
+                name: "fixture".into(),
+            }),
+        );
+        assert_eq!(command.get_program(), "fixture");
+    }
 
     #[test]
     fn a_write_failure_leaves_no_file_behind() {

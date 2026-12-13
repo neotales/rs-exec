@@ -6,12 +6,31 @@ use crate::parser;
 
 pub(crate) const MAX_NESTING_DEPTH: usize = 64;
 
-/// A parsed portable script consisting of sequential command lists.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[non_exhaustive]
+/// A validated, independently executable portable script.
+///
+/// Construct scripts with [`Self::parse`]. Traversal borrows the validated tree, never
+/// mutable statements:
+///
+/// ```compile_fail
+/// use neotales_exec_script::Script;
+///
+/// let mut script = Script::parse("echo ok").unwrap();
+/// script.statements().reverse();
+/// ```
+///
+/// A nested block is not independently executable: its control transfers may depend on
+/// its enclosing construct.
+///
+/// ```compile_fail
+/// use neotales_exec_script::{Node, Runner, Script};
+///
+/// let script = Script::parse("for item in value { break }").unwrap();
+/// let Node::For(expr) = &script.statements()[0].first.stages[0] else { unreachable!() };
+/// Runner::new().output_parsed(&expr.body).unwrap();
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Script {
-    /// Top-level `&&` / `||` command lists executed in order.
-    pub statements: Vec<List>,
+    statements: Block,
 }
 
 impl Script {
@@ -23,7 +42,31 @@ impl Script {
     /// quote, an unclosed parenthesis or brace, a missing redirection target, or excessive
     /// nesting depth.
     pub fn parse(source: &str) -> Result<Self, Error> {
-        Self::parse_at(source, 0, 1, 1)
+        Ok(Self {
+            statements: Block::parse_at(source, 0, 1, 1)?,
+        })
+    }
+
+    /// Borrows the top-level `&&` / `||` command lists in source order.
+    #[must_use]
+    pub fn statements(&self) -> &[List] {
+        self.statements.statements()
+    }
+
+    pub(crate) fn block(&self) -> &Block {
+        &self.statements
+    }
+}
+
+/// A nested statement block. Unlike [`Script`], it may depend on enclosing control flow.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Block {
+    statements: Vec<List>,
+}
+
+impl Block {
+    pub(crate) const fn new(statements: Vec<List>) -> Self {
+        Self { statements }
     }
 
     pub(crate) fn parse_at(
@@ -33,18 +76,24 @@ impl Script {
         column: usize,
     ) -> Result<Self, Error> {
         let tokens = lexer::tokenize_at(source, depth, line, column)?;
-        let script = parser::parse_tokens_with_depth(tokens, depth)?;
-        validate(&script, depth)?;
-        Ok(script)
+        let block = parser::parse_tokens_with_depth(tokens, depth)?;
+        validate(&block, depth)?;
+        Ok(block)
+    }
+
+    /// Borrows the block's `&&` / `||` command lists in source order.
+    #[must_use]
+    pub fn statements(&self) -> &[List] {
+        &self.statements
     }
 }
 
 // Validate the completed tree rather than relying on separate lexer and parser counters: a
 // substitution lexed inside a syntactic block must consume the same nesting budget.
 #[allow(clippy::too_many_lines)] // Keep all AST edges together so additions cannot hide from the audit.
-fn validate(script: &Script, depth: usize) -> Result<(), Error> {
+fn validate(script: &Block, depth: usize) -> Result<(), Error> {
     enum Item<'a> {
-        Script(&'a Script, usize),
+        Block(&'a Block, usize),
         Pipeline(&'a Pipeline, usize),
         Node(&'a Node, usize),
         Condition(&'a Condition, usize),
@@ -52,12 +101,12 @@ fn validate(script: &Script, depth: usize) -> Result<(), Error> {
         Redirect(&'a Redirect, usize),
     }
     const MAX_AST_NODES: usize = 100_000;
-    let mut stack = vec![Item::Script(script, depth)];
+    let mut stack = vec![Item::Block(script, depth)];
     let mut count = 0usize;
     while let Some(item) = stack.pop() {
         count += 1;
         let d = match &item {
-            Item::Script(_, d)
+            Item::Block(_, d)
             | Item::Pipeline(_, d)
             | Item::Node(_, d)
             | Item::Condition(_, d)
@@ -76,8 +125,8 @@ fn validate(script: &Script, depth: usize) -> Result<(), Error> {
             });
         }
         match item {
-            Item::Script(s, d) => {
-                for list in &s.statements {
+            Item::Block(s, d) => {
+                for list in s.statements() {
                     count = count.saturating_add(1);
                     stack.push(Item::Pipeline(&list.first, d));
                     for (_, pipeline) in &list.rest {
@@ -105,7 +154,7 @@ fn validate(script: &Script, depth: usize) -> Result<(), Error> {
                     }
                 }
                 Node::Group { script, redirects } => {
-                    stack.push(Item::Script(script, d + 1));
+                    stack.push(Item::Block(script, d + 1));
                     for r in redirects {
                         stack.push(Item::Redirect(r, d));
                     }
@@ -113,19 +162,19 @@ fn validate(script: &Script, depth: usize) -> Result<(), Error> {
                 Node::If(i) => {
                     for b in &i.branches {
                         stack.push(Item::Condition(&b.condition, d + 1));
-                        stack.push(Item::Script(&b.body, d + 1));
+                        stack.push(Item::Block(&b.body, d + 1));
                     }
                     if let Some(body) = &i.else_branch {
-                        stack.push(Item::Script(body, d + 1));
+                        stack.push(Item::Block(body, d + 1));
                     }
                     for r in &i.redirects {
                         stack.push(Item::Redirect(r, d));
                     }
                 }
                 Node::Try(t) => {
-                    stack.push(Item::Script(&t.body, d + 1));
+                    stack.push(Item::Block(&t.body, d + 1));
                     for c in &t.catches {
-                        stack.push(Item::Script(&c.body, d + 1));
+                        stack.push(Item::Block(&c.body, d + 1));
                     }
                     for r in &t.redirects {
                         stack.push(Item::Redirect(r, d));
@@ -137,7 +186,7 @@ fn validate(script: &Script, depth: usize) -> Result<(), Error> {
                         for w in &arm.labels {
                             stack.push(Item::Word(w, d + 1, false));
                         }
-                        stack.push(Item::Script(&arm.body, d + 1));
+                        stack.push(Item::Block(&arm.body, d + 1));
                     }
                     for r in &s.redirects {
                         stack.push(Item::Redirect(r, d));
@@ -150,20 +199,20 @@ fn validate(script: &Script, depth: usize) -> Result<(), Error> {
                                 stack.push(Item::Word(w, d + 1, true));
                             }
                         }
-                        ForSource::LinesCommand(s) => stack.push(Item::Script(s, d + 2)),
+                        ForSource::LinesCommand(s) => stack.push(Item::Block(s, d + 2)),
                         ForSource::LinesFile(w) | ForSource::Glob(w) => {
                             stack.push(Item::Word(w, d + 1, false));
                         }
                         ForSource::Range { .. } => {}
                     }
-                    stack.push(Item::Script(&f.body, d + 1));
+                    stack.push(Item::Block(&f.body, d + 1));
                     for r in &f.redirects {
                         stack.push(Item::Redirect(r, d));
                     }
                 }
                 Node::While(w) => {
                     stack.push(Item::Condition(&w.condition, d + 1));
-                    stack.push(Item::Script(&w.body, d + 1));
+                    stack.push(Item::Block(&w.body, d + 1));
                     for r in &w.redirects {
                         stack.push(Item::Redirect(r, d));
                     }
@@ -195,7 +244,7 @@ fn validate(script: &Script, depth: usize) -> Result<(), Error> {
                                 message: "\"$@\" is only valid as a list element".to_owned(),
                             });
                         }
-                        WordPart::CommandSubst(s) => stack.push(Item::Script(s, d + 1)),
+                        WordPart::CommandSubst(s) => stack.push(Item::Block(s, d + 1)),
                         WordPart::Arithmetic(a) => {
                             count = count.saturating_add(a.instruction_count());
                             if d.saturating_add(1).saturating_add(a.nesting_depth())
@@ -224,7 +273,7 @@ fn validate(script: &Script, depth: usize) -> Result<(), Error> {
                 | Redirect::BothAppend(w)
                 | Redirect::HereString(w)
                 | Redirect::HereDoc(w) => stack.push(Item::Word(w, d, false)),
-                Redirect::StdinCommand(s) => stack.push(Item::Script(s, d + 1)),
+                Redirect::StdinCommand(s) => stack.push(Item::Block(s, d + 1)),
                 Redirect::StderrToStdout => {}
             },
         }
@@ -278,7 +327,7 @@ pub enum Node {
     /// A parenthesized subshell script `( ... )` with optional redirections.
     Group {
         /// The inner script run inside the subshell group.
-        script: Script,
+        script: Block,
         /// Redirections attached after the closing `)`.
         redirects: Vec<Redirect>,
     },
@@ -307,7 +356,7 @@ pub struct ForExpr {
     /// Values to iterate.
     pub source: ForSource,
     /// Loop body.
-    pub body: Script,
+    pub body: Block,
     /// Redirections applied to the loop.
     pub redirects: Vec<Redirect>,
 }
@@ -328,7 +377,7 @@ pub enum ForSource {
         inclusive: bool,
     },
     /// Lines from a command.
-    LinesCommand(Script),
+    LinesCommand(Block),
     /// Lines from a file.
     LinesFile(Word),
     /// Files matched by a pattern.
@@ -342,7 +391,7 @@ pub struct WhileExpr {
     /// Loop condition.
     pub condition: Condition,
     /// Loop body.
-    pub body: Script,
+    pub body: Block,
     /// Redirections applied to the loop.
     pub redirects: Vec<Redirect>,
 }
@@ -354,7 +403,7 @@ pub struct IfExpr {
     /// Ordered `if` and `elseif` / `elif` / `else if` branches.
     pub branches: Vec<IfBranch>,
     /// Optional trailing `else { ... }` block.
-    pub else_branch: Option<Script>,
+    pub else_branch: Option<Block>,
     /// Redirections attached after the final `}`.
     pub redirects: Vec<Redirect>,
 }
@@ -366,7 +415,7 @@ pub struct IfBranch {
     /// Condition tested before running `body`.
     pub condition: Condition,
     /// Statements run when `condition` evaluates to true.
-    pub body: Script,
+    pub body: Block,
 }
 
 /// A `try { ... } catch ... { ... }` block that handles a bad exit code.
@@ -374,7 +423,7 @@ pub struct IfBranch {
 #[non_exhaustive]
 pub struct TryExpr {
     /// Statements run until the first one finishes with a non-zero status.
-    pub body: Script,
+    pub body: Block,
     /// Catch arms, tried in order. The first match handles the failure.
     pub catches: Vec<CatchArm>,
     /// Redirections attached after the final `}`.
@@ -388,7 +437,7 @@ pub struct CatchArm {
     /// Exit codes this arm matches. Empty for a bare `catch`, which matches any non-zero status.
     pub codes: Vec<i32>,
     /// Statements run when this arm matches.
-    pub body: Script,
+    pub body: Block,
 }
 
 /// A `switch ( WORD ) { case ... }` statement.
@@ -412,7 +461,7 @@ pub struct SwitchArm {
     /// Whether this arm is `default`.
     pub is_default: bool,
     /// Statements run when this arm matches or is fallen into.
-    pub body: Script,
+    pub body: Block,
     /// Whether the body ended with `fallthrough`, continuing into the next arm.
     pub fallthrough: bool,
 }
@@ -514,7 +563,7 @@ pub enum Redirect {
     /// `< path`: read standard input from a file.
     StdinFile(Word),
     /// `< (command)`: execute `command` and feed its standard output into standard input.
-    StdinCommand(Box<Script>),
+    StdinCommand(Box<Block>),
     /// `2>&1`: duplicate standard output to standard error.
     StderrToStdout,
     /// `&> path`: redirect both output streams to a new file.
@@ -568,7 +617,7 @@ pub enum WordPart {
     /// Text (unquoted or double-quoted) subject to `$VAR` / `${VAR}` expansion at runtime.
     Expandable(String),
     /// A `$( ... )` command substitution executed in a subshell with trailing newlines stripped.
-    CommandSubst(Script),
+    CommandSubst(Block),
     /// All positional arguments as separate list elements.
     AllArgs,
     /// A parsed arithmetic expression.
@@ -615,7 +664,7 @@ mod validation_tests {
     #[test]
     fn parenthesized_condition_preview_preserves_substitutions() {
         let script = Script::parse("if ( $(echo left) == $(echo right) ) { echo ok; }").unwrap();
-        let super::Node::If(branches) = &script.statements[0].first.stages[0] else {
+        let super::Node::If(branches) = &script.statements()[0].first.stages[0] else {
             panic!("expected if");
         };
         let super::Condition::Compare { left, right, .. } = &branches.branches[0].condition else {
@@ -625,14 +674,14 @@ mod validation_tests {
             let [super::WordPart::CommandSubst(inner)] = word.parts.as_slice() else {
                 panic!("expected command substitution");
             };
-            assert_eq!(inner.statements.len(), 1);
+            assert_eq!(inner.statements().len(), 1);
         }
     }
 
     #[test]
     fn group_condition_fallback_preserves_words() {
         let script = Script::parse("if (echo $(echo nested)) | cat { echo ok; }").unwrap();
-        let super::Node::If(branches) = &script.statements[0].first.stages[0] else {
+        let super::Node::If(branches) = &script.statements()[0].first.stages[0] else {
             panic!("expected if");
         };
         let super::Condition::Command(pipeline) = &branches.branches[0].condition else {
@@ -642,10 +691,10 @@ mod validation_tests {
         let super::Node::Group { script, .. } = &pipeline.stages[0] else {
             panic!("expected group");
         };
-        let super::Node::Command(command) = &script.statements[0].first.stages[0] else {
+        let super::Node::Command(command) = &script.statements()[0].first.stages[0] else {
             panic!("expected command");
         };
         assert!(matches!(command.words[1].parts.as_slice(),
-            [super::WordPart::CommandSubst(inner)] if inner.statements.len() == 1));
+            [super::WordPart::CommandSubst(inner)] if inner.statements().len() == 1));
     }
 }

@@ -85,16 +85,16 @@ impl CommandDefaults {
         self
     }
 
-    /// Configures whether commands run inside a process group (Unix) or job object (Windows)
-    /// by default so failures/timeouts kill the entire descendant tree.
+    /// Defaults commands to a process group (Unix) or job object (Windows) so cleanup can
+    /// attempt to terminate descendants. See [`crate::Command::isolate_process_tree`] for limits.
     #[must_use]
     pub const fn isolate_process_tree(mut self, isolate: bool) -> Self {
         self.isolate_process_tree = isolate;
         self
     }
 
-    /// Sets a default maximum execution duration before killing the process and returning
-    /// [`Error::TimedOut`](crate::Error::TimedOut).
+    /// Sets the default execution deadline. See [`crate::Command::timeout`] for what it covers
+    /// and how cleanup failures are reported.
     #[must_use]
     pub const fn timeout(mut self, duration: Duration) -> Self {
         self.timeout = Some(duration);

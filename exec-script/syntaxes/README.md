@@ -11,6 +11,10 @@ This directory contains editor syntax definitions for portable `neotales-exec-sc
 | VS Code local extension | [vscode/package.json](vscode/package.json), [vscode/language-configuration.json](vscode/language-configuration.json) |
 | Vim / Neovim | [vim/ftdetect/vrun.vim](vim/ftdetect/vrun.vim), [vim/syntax/vrun.vim](vim/syntax/vrun.vim) |
 
+Heredoc highlighting recognizes common unquoted, single-quoted, and double-quoted delimiters
+without treating the rest of the command header as body text. The editor definitions do not
+queue multiple heredocs on one command line.
+
 ## Installation
 
 ### VS Code

@@ -51,7 +51,7 @@ ship from the same version tag; sibling dependencies are pinned to that exact ve
 
 ## Licence
 
-Each crate includes its own license file: [workspace license](LICENSE.md),
+Each crate includes its own license file: [workspace license](https://github.com/neotales/rs-exec/blob/dev/LICENSE.md),
 [`neotales-exec`](https://github.com/neotales/rs-exec/blob/dev/exec/LICENSE.md),
 [`neotales-run-script`](https://github.com/neotales/rs-exec/blob/dev/run-script/LICENSE.md), and
 [`neotales-exec-script`](https://github.com/neotales/rs-exec/blob/dev/exec-script/LICENSE.md).

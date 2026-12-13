@@ -79,26 +79,25 @@ where
     Ok(build(all))
 }
 
-/// Builds `deno eval -- <script> <args>`.
+/// Writes source to a private file and runs it without granting all permissions.
 ///
 /// # Errors
 ///
-/// This constructor currently has no failure cases.
+/// Returns an I/O error if the private source file cannot be created or written.
 pub fn inline<'a>(
     script: &str,
     args: impl IntoIterator<Item = &'a str>,
 ) -> std::io::Result<Command> {
-    inline_with_shell_args(script, [], args)
+    inline_with_shell_args(script, FILE_ARGS, args)
 }
 
-/// Builds `deno <shell_args> eval -- <script> <args>`.
+/// Builds `deno <shell_args> <private source file> <args>`.
 ///
-/// [`inline()`] has no prefix today, so `shell_args` is inserted before `eval`; an empty list means
-/// no prefix, and a caller who wants the default uses [`inline()`].
+/// `shell_args` replaces the default `run` prefix. Use `["run", "-A"]` to grant all permissions.
 ///
 /// # Errors
 ///
-/// This constructor currently has no failure cases.
+/// Returns an I/O error if the private source file cannot be created or written.
 pub fn inline_with_shell_args<'a, S, A>(
     script: &str,
     shell_args: S,
@@ -108,12 +107,11 @@ where
     S: IntoIterator<Item = &'a str>,
     A: IntoIterator<Item = &'a str>,
 {
+    let path = common::temp_file(script, "ts")?;
     let mut all: Vec<OsString> = shell_args.into_iter().map(OsString::from).collect();
-    all.push("eval".into());
-    all.push("--".into());
-    all.push(script.into());
+    all.push(path.path().as_os_str().to_owned());
     all.extend(args.into_iter().map(OsString::from));
-    Ok(build(all))
+    Ok(path.attach(build(all)))
 }
 
 /// Runs `text` as a file when it is one line ending in a JavaScript extension, and inline
@@ -121,7 +119,7 @@ where
 ///
 /// # Errors
 ///
-/// This constructor currently has no failure cases.
+/// Returns an I/O error if the private source file cannot be created or written.
 pub fn script<'a>(text: &str, args: impl IntoIterator<Item = &'a str>) -> std::io::Result<Command> {
     match common::script_file(text, &EXTENSIONS) {
         Some(path) => file(path, args),

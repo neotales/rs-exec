@@ -40,7 +40,8 @@ output, or `pipe()` to connect another command. Prefer `file` or `inline` for ex
 
 **Choose runtime options explicitly.** Deno file execution does not grant all permissions by
 default. `deno::file_with_shell_args("app.ts", ["run", "-A"], [])` grants all permissions. Deno
-`eval` has its own permissions and is not a sandbox. On Windows, opt in to PowerShell policy
+inline source is materialized privately and uses `deno run` without `-A` by default; this is not a
+sandbox. On Windows, opt in to PowerShell policy
 bypass by including `["-ExecutionPolicy", "Bypass"]` in the flags for `*_with_shell_args`.
 PowerShell passes source through `-File` and retains its native script parameter binding.
 

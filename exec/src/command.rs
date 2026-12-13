@@ -121,6 +121,8 @@ pub struct Command {
     overrides: ExecutionOverrides,
     loggers: Option<LoggerList>,
     logging_disabled: bool,
+    inherit_exec_logger: bool,
+    lookup_failure: Option<crate::ResolveError>,
     temporary_file: Option<PathBuf>,
     owned_temp: Option<OwnedTempFile>,
     #[cfg(windows)]
@@ -165,6 +167,8 @@ impl Command {
             overrides: ExecutionOverrides::default(),
             loggers: None,
             logging_disabled: false,
+            inherit_exec_logger: true,
+            lookup_failure: None,
             temporary_file: None,
             owned_temp: None,
             #[cfg(windows)]
@@ -359,17 +363,20 @@ impl Command {
     }
 
     /// Configures whether this command runs inside an isolated process group (Unix) or job object
-    /// (Windows) so cleanup kills the entire descendant tree.
+    /// (Windows) so cleanup attempts to terminate descendants. Windows jobs do not have
+    /// kill-on-close enabled: `process-wrap` 10.0.2 does not expose it on the synchronous
+    /// wrapper. On Unix, normal leader exit does not terminate descendants, and processes
+    /// that leave the group are not contained.
     #[must_use]
     pub const fn isolate_process_tree(mut self, isolate: bool) -> Self {
         self.overrides.isolate(isolate);
         self
     }
 
-    /// Limits total execution time for this command, killing the process tree and returning
-    /// [`Error::TimedOut`] if exceeded. The clock covers stage startup and pipe drain, but
-    /// cannot interrupt a synchronous spawn or logging hook. Cleanup has a separate finite grace
-    /// period. On Unix, descendants that leave the process group are not contained.
+    /// Limits total execution time. On expiry, cleanup attempts to terminate the process tree
+    /// and returns [`Error::TimedOut`] or [`Error::CleanupIncomplete`]. The clock covers startup
+    /// and pipe drain but cannot interrupt a synchronous spawn or logging hook. Cleanup has a
+    /// separate finite grace period. See [`Self::isolate_process_tree`] for platform limits.
     #[must_use]
     pub const fn timeout(mut self, duration: Duration) -> Self {
         self.overrides.timeout(Some(duration));
@@ -420,6 +427,24 @@ impl Command {
     #[must_use]
     pub fn disable_logger(mut self) -> Self {
         self.logging_disabled = true;
+        self
+    }
+
+    /// Controls global hooks for this command without affecting its instance hooks.
+    /// Global hooks are inherited by default and receive unredacted command metadata.
+    #[must_use]
+    pub const fn inherit_exec_logger(mut self, inherit: bool) -> Self {
+        self.inherit_exec_logger = inherit;
+        self
+    }
+
+    /// Prevents this command from starting and reports the given lookup failure at execution.
+    ///
+    /// This allows infallible command builders to defer a failed executable lookup. The error's
+    /// I/O kind is retained, but platform-specific details are not.
+    #[must_use]
+    pub fn with_lookup_failure(mut self, failure: crate::ResolveError) -> Self {
+        self.lookup_failure = Some(failure);
         self
     }
 
@@ -665,6 +690,13 @@ impl Command {
             value.as_encoded_bytes().contains(&0)
         }
 
+        if let Some(failure) = &self.lookup_failure {
+            return Err(Error::Lookup(match failure {
+                crate::ResolveError::Missing => crate::ResolveError::Missing,
+                crate::ResolveError::Denied => crate::ResolveError::Denied,
+                crate::ResolveError::Io(error) => crate::ResolveError::Io(error.kind().into()),
+            }));
+        }
         if self.program.is_empty() {
             return Err(Error::EmptyCommand);
         }
@@ -768,7 +800,7 @@ impl Command {
             None => Vec::new(),
         };
 
-        let global = if has_global_loggers() {
+        let global = if self.inherit_exec_logger && has_global_loggers() {
             global_hooks()
         } else {
             Vec::new()
@@ -866,6 +898,26 @@ fn env_lookup_key(key: &OsStr) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_hooks_can_be_suppressed_without_suppressing_local_hooks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let global_count = Arc::new(AtomicUsize::new(0));
+        let local_count = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&global_count);
+        let handle = crate::add_logger(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut cmd = Command::new("fixture").inherit_exec_logger(false);
+        let count = Arc::clone(&local_count);
+        let _local = cmd.add_logger(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        cmd.fire_hooks();
+        assert_eq!(global_count.load(Ordering::SeqCst), 0);
+        assert_eq!(local_count.load(Ordering::SeqCst), 1);
+        handle.detach();
+    }
 
     #[test]
     fn env_index_handles_updates_removals_and_clear() {

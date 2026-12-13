@@ -491,14 +491,19 @@ fn sh_inline_executes_when_sh_exists() {
 }
 
 #[test]
-fn deno_file_requires_permission_opt_in_and_deno_inline_evals() {
+fn deno_file_and_inline_require_permission_opt_in() {
     assert_eq!(
         args(&deno::file("app.ts", ["--x"]).unwrap()),
         ["run", "app.ts", "--x"]
     );
+    let inline = deno::inline("console.log(1)", ["data"]).unwrap();
+    let inline_args = args(&inline);
+    assert_eq!(inline_args[0], "run");
+    assert_eq!(inline_args[2], "data");
+    assert!(!inline_args.iter().any(|arg| arg == "-A" || arg == "eval"));
     assert_eq!(
-        args(&deno::inline("console.log(1)", []).unwrap()),
-        ["eval", "--", "console.log(1)"]
+        std::fs::read_to_string(inline.temp_file().unwrap()).unwrap(),
+        "console.log(1)"
     );
     assert_eq!(
         args(&deno::script("app.ts", []).unwrap()),

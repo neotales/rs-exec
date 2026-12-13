@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{self, Cursor, PipeReader, PipeWriter, Read as _, Write as _};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,12 +11,17 @@ use std::time::{Duration, Instant};
 use crate::Error;
 
 pub(crate) const INTERMEDIATE_LIMIT: usize = 16 * 1024 * 1024;
+const ENVIRONMENT_LIMIT: usize = 16 * 1024 * 1024;
+const WORKER_LIMIT: usize = 64;
 const IO_CHUNK: usize = 8192;
+const IO_TICK: Duration = Duration::from_millis(5);
 
 pub(crate) struct Limits {
     start: Instant,
     timeout: Option<Duration>,
     iterations: AtomicUsize,
+    environment: Budget,
+    workers: Budget,
 }
 
 impl Limits {
@@ -25,6 +30,8 @@ impl Limits {
             start: Instant::now(),
             timeout,
             iterations: AtomicUsize::new(iterations),
+            environment: Budget::new(ENVIRONMENT_LIMIT),
+            workers: Budget::new(WORKER_LIMIT),
         }
     }
 
@@ -52,6 +59,77 @@ impl Limits {
             .map(|_| ())
             .map_err(|_| Error::LoopLimit)
     }
+
+    pub(crate) fn reserve_environment(&self, bytes: usize) -> Result<Reservation, Error> {
+        self.environment
+            .reserve(bytes)
+            .ok_or(Error::EnvironmentLimit)
+    }
+
+    pub(crate) fn reserve_workers(&self, count: usize) -> Result<Reservation, Error> {
+        self.check()?;
+        self.workers.reserve(count).ok_or(Error::WorkerLimit)
+    }
+}
+
+#[derive(Clone)]
+struct Budget {
+    used: Arc<AtomicUsize>,
+    max: usize,
+}
+
+impl Budget {
+    fn new(max: usize) -> Self {
+        Self {
+            used: Arc::default(),
+            max,
+        }
+    }
+
+    fn reserve(&self, count: usize) -> Option<Reservation> {
+        let mut reservation = Reservation {
+            budget: self.clone(),
+            count: 0,
+        };
+        reservation.resize(count).then_some(reservation)
+    }
+}
+
+pub(crate) struct Reservation {
+    budget: Budget,
+    count: usize,
+}
+
+impl Reservation {
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn resize(&mut self, count: usize) -> bool {
+        let used = &self.budget.used;
+        if let Some(delta) = count.checked_sub(self.count) {
+            if delta != 0
+                && used
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                        used.checked_add(delta)
+                            .filter(|total| *total <= self.budget.max)
+                    })
+                    .is_err()
+            {
+                return false;
+            }
+        } else {
+            used.fetch_sub(self.count - count, Ordering::Relaxed);
+        }
+        self.count = count;
+        true
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.count, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]
@@ -77,6 +155,7 @@ impl Input {
     ) -> Result<Box<dyn io::Read + Send + 'a>, Error> {
         Ok(match self {
             Self::Null => Box::new(io::empty()),
+            Self::Inherit if limits.timeout.is_some() => return Err(Error::BoundedInheritedStdin),
             Self::Inherit => Box::new(io::stdin()),
             Self::File(file) => Box::new(file.try_clone().map_err(io_error)?),
             Self::Pipe(reader) => Box::new(DeadlineReader {
@@ -87,32 +166,125 @@ impl Input {
         })
     }
 
-    pub(crate) fn stdio(&self, limits: &Arc<Limits>) -> Result<Stdio, Error> {
-        Ok(match self {
+    pub(crate) fn stdio(&self, limits: &Arc<Limits>) -> Result<(Stdio, Option<PipeWorker>), Error> {
+        let stdio = match self {
             Self::Null => Stdio::null(),
             Self::Inherit => Stdio::inherit(),
             Self::File(file) => Stdio::from(file.try_clone().map_err(io_error)?),
             Self::Pipe(reader) => Stdio::from(reader.try_clone().map_err(io_error)?),
             Self::Bytes(bytes) => {
                 let (reader, mut writer) = io::pipe().map_err(io_error)?;
+                nonblocking_writer(&writer).map_err(io_error)?;
                 let mut source = SharedCursor(Arc::clone(bytes));
-                let limits = Arc::clone(limits);
-                // Closing the read end wakes the writer if the child exits without reading.
-                thread::Builder::new()
-                    .spawn(move || {
-                        let mut chunk = [0; IO_CHUNK];
-                        while limits.check().is_ok() {
-                            match source.read(&mut chunk) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) if writer.write_all(&chunk[..n]).is_err() => break,
-                                Ok(_) => {}
+                let worker = PipeWorker::spawn(limits, move |limits, stop| {
+                    let mut chunk = [0; IO_CHUNK];
+                    while !stop.load(Ordering::Relaxed) {
+                        limits.check()?;
+                        let n = source.read(&mut chunk).map_err(io_error)?;
+                        if n == 0 {
+                            break;
+                        }
+                        let mut pending = &chunk[..n];
+                        while !pending.is_empty() && !stop.load(Ordering::Relaxed) {
+                            limits.check()?;
+                            match writer.write(pending) {
+                                Ok(0) => pause(limits)?,
+                                Ok(n) => pending = &pending[n..],
+                                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                    pause(limits)?;
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                                    return Ok(());
+                                }
+                                Err(err) => return Err(io_error(err)),
                             }
                         }
-                    })
-                    .map_err(io_error)?;
-                Stdio::from(reader)
+                    }
+                    Ok(())
+                })?;
+                return Ok((Stdio::from(reader), Some(worker)));
             }
+        };
+        Ok((stdio, None))
+    }
+}
+
+fn pause(limits: &Limits) -> Result<(), Error> {
+    thread::sleep(limits.remaining()?.unwrap_or(IO_TICK).min(IO_TICK));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn nonblocking_writer(writer: &PipeWriter) -> io::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let flags = OFlag::from_bits_retain(fcntl(writer, FcntlArg::F_GETFL)?);
+    fcntl(writer, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn nonblocking_writer(writer: &PipeWriter) -> io::Result<()> {
+    use win_pipes_sys::{PipeMode, PipeStateUpdate, set_named_pipe_handle_state};
+    set_named_pipe_handle_state(
+        writer,
+        &PipeStateUpdate {
+            mode: Some(PipeMode::NOWAIT),
+            ..PipeStateUpdate::default()
+        },
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn nonblocking_writer(_writer: &PipeWriter) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(crate) struct PipeWorker {
+    stop: Arc<AtomicBool>,
+    job: Option<thread::JoinHandle<Result<(), Error>>>,
+}
+
+impl PipeWorker {
+    fn spawn(
+        limits: &Arc<Limits>,
+        run: impl FnOnce(&Limits, &AtomicBool) -> Result<(), Error> + Send + 'static,
+    ) -> Result<Self, Error> {
+        let reservation = limits.reserve_workers(1)?;
+        let limits = Arc::clone(limits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let job = thread::Builder::new()
+            .spawn(move || {
+                let _reservation = reservation;
+                run(&limits, &stopped)
+            })
+            .map_err(io_error)?;
+        Ok(Self {
+            stop,
+            job: Some(job),
         })
+    }
+
+    pub(crate) fn finish(mut self, cancel: bool) -> Result<(), Error> {
+        if cancel {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<(), Error> {
+        self.job.take().map_or(Ok(()), |job| {
+            job.join()
+                .unwrap_or_else(|_| Err(io_error(io::Error::other("pipe worker stopped"))))
+        })
+    }
+}
+
+impl Drop for PipeWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.join();
     }
 }
 
@@ -123,7 +295,7 @@ struct DeadlineReader<'a> {
 
 impl io::Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        read_pipe(&mut self.reader, buf, self.limits).map_err(|err| match err {
+        read_pipe(&mut self.reader, buf, self.limits, None).map_err(|err| match err {
             Error::Io { source, .. } => source,
             Error::Timeout => io::ErrorKind::TimedOut.into(),
             _ => io::Error::other("pipe read failed"),
@@ -131,13 +303,20 @@ impl io::Read for DeadlineReader<'_> {
     }
 }
 
-pub(crate) fn read_pipe(
+fn read_pipe(
     reader: &mut PipeReader,
     buf: &mut [u8],
     limits: &Limits,
+    stop: Option<&AtomicBool>,
 ) -> Result<usize, Error> {
     loop {
-        let wait = limits.remaining()?;
+        if buf.is_empty() || stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return Ok(0);
+        }
+        let mut wait = limits.remaining()?;
+        if stop.is_some() {
+            wait = Some(wait.unwrap_or(IO_TICK).min(IO_TICK));
+        }
         if let Some(wait) = wait {
             match pipe_ready(reader, buf.len(), wait) {
                 Ok(Some(0)) => return Ok(0),
@@ -210,7 +389,7 @@ pub(crate) enum Sink {
 impl Sink {
     pub(crate) fn capture(cap: Option<usize>, intermediate: bool) -> Self {
         Self::Capture(Arc::new(Capture {
-            bytes: Mutex::default(),
+            buffer: Mutex::default(),
             cap,
             intermediate,
         }))
@@ -227,13 +406,45 @@ impl Sink {
         }
     }
 
-    pub(crate) fn take(&self) -> Result<Vec<u8>, Error> {
+    pub(crate) fn take(&self) -> Result<Captured, Error> {
         match self {
             Self::Capture(capture) => Ok(std::mem::take(
-                &mut *capture.bytes.lock().map_err(poisoned).map_err(io_error)?,
+                &mut *capture.buffer.lock().map_err(poisoned).map_err(io_error)?,
             )),
-            _ => Ok(Vec::new()),
+            _ => Ok(Captured::default()),
         }
+    }
+
+    pub(crate) fn write_captured(&self, bytes: &[u8], truncated: bool) -> Result<(), Error> {
+        self.write(bytes)?;
+        if truncated && let Self::Capture(capture) = self {
+            capture
+                .buffer
+                .lock()
+                .map_err(poisoned)
+                .map_err(io_error)?
+                .truncated = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture_pipe(
+        &self,
+        limits: &Arc<Limits>,
+    ) -> Result<(PipeWriter, PipeWorker), Error> {
+        let (mut reader, writer) = io::pipe().map_err(io_error)?;
+        let sink = self.clone();
+        let worker = PipeWorker::spawn(limits, move |limits, stop| {
+            let mut buf = [0; IO_CHUNK];
+            loop {
+                let n = read_pipe(&mut reader, &mut buf, limits, Some(stop))?;
+                if n == 0 {
+                    return Ok(());
+                }
+                sink.write(&buf[..n])?;
+            }
+        })?;
+        Ok((writer, worker))
     }
 
     pub(crate) fn stdio(&self) -> Result<Stdio, Error> {
@@ -285,22 +496,31 @@ fn inherited_stdout() -> Result<Stdio, Error> {
 }
 
 pub(crate) struct Capture {
-    bytes: Mutex<Vec<u8>>,
+    buffer: Mutex<Captured>,
     cap: Option<usize>,
     intermediate: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct Captured {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) truncated: bool,
+}
+
 impl Capture {
     fn write(&self, bytes: &[u8]) -> Result<(), Error> {
-        let mut buffer = self.bytes.lock().map_err(poisoned).map_err(io_error)?;
+        let mut buffer = self.buffer.lock().map_err(poisoned).map_err(io_error)?;
         let count = bytes.len().min(
             self.cap
-                .map_or(usize::MAX, |cap| cap.saturating_sub(buffer.len())),
+                .map_or(usize::MAX, |cap| cap.saturating_sub(buffer.bytes.len())),
         );
-        if count < bytes.len() && self.intermediate {
-            return Err(Error::IntermediateLimit);
+        if count < bytes.len() {
+            if self.intermediate {
+                return Err(Error::IntermediateLimit);
+            }
+            buffer.truncated = true;
         }
-        buffer.extend_from_slice(&bytes[..count]);
+        buffer.bytes.extend_from_slice(&bytes[..count]);
         Ok(())
     }
 }
@@ -340,5 +560,33 @@ pub(crate) fn read_bounded(
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Err(io_error(err)),
         }
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    // Exercise writer cancellation independent of OS process termination: the read end
+    // deliberately remains open, and no consumer can make room in the full pipe.
+    #[test]
+    fn joins_materialized_writer_at_deadline_with_reader_still_open() {
+        let input = Input::bytes(vec![b'x'; 1024 * 1024]).unwrap();
+        let limits = Arc::new(Limits::new(Some(Duration::from_millis(100)), 0));
+        let (read, writer) = input.stdio(&limits).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let closer = thread::spawn(move || {
+            let result = finished.recv_timeout(Duration::from_secs(2));
+            drop(read);
+            result
+        });
+        let result = writer.unwrap().finish(false);
+        let _ = done.send(());
+        closer
+            .join()
+            .unwrap()
+            .expect("writer waited for the pipe reader to close");
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert!(limits.workers.reserve(WORKER_LIMIT).is_some());
     }
 }

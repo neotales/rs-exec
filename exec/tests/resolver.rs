@@ -12,6 +12,10 @@ use neotales_exec::{
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+fn executable_name(stem: &str) -> String {
+    format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -50,11 +54,17 @@ impl Drop for Fixture {
 #[test]
 fn explicit_roots_cwd_and_candidates_do_not_fall_back() {
     let f = Fixture::new();
-    let tool = f.file("bin/tool");
+    let tool = f.file(executable_name("bin/tool"));
     let path = std::env::join_paths([Path::new("missing"), Path::new("bin")]).unwrap();
     let candidates = [PathBuf::from("absent"), PathBuf::from("tool")];
     assert_eq!(
-        resolve_executable(&f.0, Some(&path), None, &candidates).unwrap(),
+        resolve_executable(
+            &f.0,
+            Some(&path),
+            Some(std::ffi::OsStr::new(".exe")),
+            &candidates
+        )
+        .unwrap(),
         tool
     );
     assert!(matches!(
@@ -62,8 +72,14 @@ fn explicit_roots_cwd_and_candidates_do_not_fall_back() {
         Err(ResolveError::Missing)
     ));
     assert_eq!(
-        resolve_executable(&f.0, None, None, &[PathBuf::from("./bin/tool")]).unwrap(),
-        f.0.join("./bin/tool")
+        resolve_executable(
+            &f.0,
+            None,
+            Some(std::ffi::OsStr::new(".exe")),
+            &[PathBuf::from("./bin/tool")]
+        )
+        .unwrap(),
+        f.0.join(executable_name("./bin/tool"))
     );
     assert!(matches!(
         resolve_executable(Path::new("relative"), None, None, &candidates),
@@ -74,7 +90,7 @@ fn explicit_roots_cwd_and_candidates_do_not_fall_back() {
 #[test]
 fn cached_deleted_direct_path_is_revalidated() {
     let f = Fixture::new();
-    let path = f.file("cache-tool");
+    let path = f.file(executable_name("cache-tool"));
     let name = path.to_str().unwrap();
     let options = WhichOptions::default().use_cache(true);
     assert_eq!(which_first(name, &options), Some(path.clone()));
@@ -88,20 +104,27 @@ fn cached_relative_path_follows_changed_cwd() {
     if std::env::var_os(CHILD).is_some() {
         let options = WhichOptions::default().use_cache(true);
         let first = std::env::current_dir().unwrap();
-        assert_eq!(which_first("tool", &options), Some(first.join("bin/tool")));
+        assert_eq!(
+            which_first("tool", &options),
+            Some(first.join(executable_name("bin/tool")))
+        );
         std::env::set_current_dir(first.parent().unwrap().join("second")).unwrap();
         let second = std::env::current_dir().unwrap();
-        assert_eq!(which_first("tool", &options), Some(second.join("bin/tool")));
+        assert_eq!(
+            which_first("tool", &options),
+            Some(second.join(executable_name("bin/tool")))
+        );
         return;
     }
     let f = Fixture::new();
-    f.file("first/bin/tool");
-    f.file("second/bin/tool");
+    f.file(executable_name("first/bin/tool"));
+    f.file(executable_name("second/bin/tool"));
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg("cached_relative_path_follows_changed_cwd")
         .env(CHILD, "1")
         .env("PATH", "bin")
+        .env("PATHEXT", ".exe")
         .current_dir(f.0.join("first"))
         .status()
         .unwrap();
@@ -111,16 +134,17 @@ fn cached_relative_path_follows_changed_cwd() {
 #[test]
 fn exact_direct_first_agrees_with_all() {
     let f = Fixture::new();
-    let path = f.file("direct");
+    let path = f.file(executable_name("direct"));
     let name = path.to_str().unwrap();
     let first = which_first(name, &WhichOptions::default());
+    assert_eq!(first.as_ref(), Some(&path));
     assert_eq!(which_all(name, None).first(), first.as_ref());
 }
 
 #[test]
 fn registry_keeps_caller_registration_and_skips_unset_expansions() {
     let f = Fixture::new();
-    let path = f.file("registered");
+    let path = f.file(executable_name("registered"));
     let name = format!(
         "resolver_test_{}_{}",
         std::process::id(),
@@ -235,4 +259,15 @@ fn windows_direct_suffixes_and_invalid_pathext() {
     let first = which_first(f.0.join("tool").to_str().unwrap(), &WhichOptions::default());
     let all = which_all(f.0.join("tool").to_str().unwrap(), None);
     assert_eq!(all.first(), first.as_ref());
+}
+#[cfg(windows)]
+#[test]
+fn windows_rejects_unsupported_literal_even_with_exe_sibling() {
+    let f = Fixture::new();
+    let literal = f.file("identity");
+    f.file("identity.exe");
+    assert!(matches!(
+        resolve_executable(&f.0, None, None, &[literal]),
+        Err(ResolveError::Denied)
+    ));
 }

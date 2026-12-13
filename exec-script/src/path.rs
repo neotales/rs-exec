@@ -86,11 +86,10 @@ pub(crate) fn executable_test(path: &Path, _env: &Env) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn executable_test(path: &Path, env: &Env) -> bool {
-    let Some(ext) = path.extension().and_then(OsStr::to_str) else {
-        return false;
-    };
-    path.is_file() && windows_suffixes(env).any(|suffix| suffix.eq_ignore_ascii_case(ext))
+pub(crate) fn executable_test(path: &Path, _env: &Env) -> bool {
+    path.parent().is_some_and(|cwd| {
+        resolve_executable(cwd, None, Some(OsStr::new("!")), &[path.to_path_buf()]).is_ok()
+    })
 }
 
 #[cfg(windows)]

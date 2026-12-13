@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use neotales_exec_script::{ArithmeticErrorKind, Error, Runner};
 
@@ -161,6 +161,144 @@ fn timeout_across_groups_and_pipes_is_shared() {
 }
 
 #[test]
+#[ignore = "child fixture; stdin must be a controlled open pipe"]
+fn inherited_stdin_child() {
+    let runner = Runner::new().env_clear().timeout(Duration::from_millis(25));
+    assert!(matches!(
+        runner.run("cat"),
+        Err(Error::BoundedInheritedStdin)
+    ));
+}
+
+#[test]
+fn deadline_does_not_wait_for_inherited_stdin_eof() {
+    use std::process::{Command, Stdio};
+    let (read, write) = std::io::pipe().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "inherited_stdin_child"])
+        .stdin(Stdio::from(read))
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            drop(write); // The runner returned even though the pipe never reached EOF.
+            assert!(status.success());
+            break;
+        }
+        if started.elapsed() >= Duration::from_secs(1) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("bounded fallback waited for stdin EOF");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn stage_budget_includes_concurrent_nested_pipelines() {
+    let runner = Runner::new().env_clear();
+    let flat = "true | ".repeat(63) + "true";
+    assert_eq!(runner.output(&flat).unwrap().code, 0);
+    assert!(matches!(
+        runner.output(&("true | ".to_owned() + &flat)),
+        Err(Error::WorkerLimit)
+    ));
+    assert!(matches!(
+        runner.output(&("(true | true) | ".to_owned() + &"true | ".repeat(62) + "true")),
+        Err(Error::WorkerLimit),
+    ));
+    assert_eq!(runner.output("true | true\ntrue | true").unwrap().code, 0);
+}
+
+#[test]
+fn environment_budget_includes_initial_values_writes_and_live_forks() {
+    const MIB: usize = 1024 * 1024;
+    let large = "x".repeat(9 * MIB);
+    let runner = Runner::new().env_clear().env("BIG", &large);
+    assert!(matches!(
+        runner.clone().env("EXTRA", &large).output("true"),
+        Err(Error::EnvironmentLimit),
+    ));
+    assert!(matches!(
+        runner.output("EXTRA=$BIG"),
+        Err(Error::EnvironmentLimit)
+    ));
+    assert!(matches!(
+        runner.output("(SMALL=local)"),
+        Err(Error::EnvironmentLimit)
+    ));
+    assert!(runner.output("unset BIG\nSMALL=local").is_ok());
+}
+
+#[test]
+fn fallback_capture_reports_exact_and_over_limit_per_stream() {
+    let runner = Runner::new().env_clear();
+    let source = "printf abcdefghijklmnopqr\nabsent";
+    let exact = runner.clone().max_output_bytes(18).output(source).unwrap();
+    assert_eq!(exact.stdout, b"abcdefghijklmnopqr");
+    assert_eq!(exact.stderr, b"command not found\n");
+    assert!(!exact.stdout_truncated() && !exact.stderr_truncated());
+    let both = runner.max_output_bytes(17).output(source).unwrap();
+    assert_eq!(both.stdout, b"abcdefghijklmnopq");
+    assert_eq!(both.stderr, b"command not found");
+    assert!(both.stdout_truncated() && both.stderr_truncated());
+}
+
+#[cfg(unix)]
+#[test]
+fn external_capture_reports_exact_and_over_limit_per_stream() {
+    let dir = Scratch::new();
+    let runner = dir.runner().max_output_bytes(2);
+    let exact = runner
+        .output("/bin/sh -c 'printf ab; printf cd >&2'")
+        .unwrap();
+    assert_eq!(exact.stdout, b"ab");
+    assert_eq!(exact.stderr, b"cd");
+    assert!(!exact.stdout_truncated() && !exact.stderr_truncated());
+    let over = runner
+        .output("/bin/sh -c 'printf abc; printf cde >&2'")
+        .unwrap();
+    assert_eq!(over.stdout, exact.stdout);
+    assert_eq!(over.stderr, exact.stderr);
+    assert!(over.stdout_truncated() && over.stderr_truncated());
+
+    let exact = runner
+        .output("/bin/sh -c 'printf a; printf b >&2' 2>&1")
+        .unwrap();
+    let over = runner
+        .output("/bin/sh -c 'printf a; printf bc >&2' 2>&1")
+        .unwrap();
+    assert_eq!(over.stdout, exact.stdout);
+    assert_eq!(over.stdout, b"ab");
+    assert!(!exact.stdout_truncated() && over.stdout_truncated() && !over.stderr_truncated());
+}
+
+#[cfg(unix)]
+#[test]
+fn external_materialized_input_streams_and_joins_when_the_child_stops_reading() {
+    let dir = Scratch::new();
+    let bytes = "x".repeat(512 * 1024);
+    fs::write(dir.0.join("large"), &bytes).unwrap();
+    let runner = dir.runner();
+    let output = runner.output("/bin/cat < (cat large)").unwrap();
+    assert_eq!(output.stdout, bytes.as_bytes());
+    assert_eq!(
+        runner
+            .output("/bin/sh -c 'exit 0' < (cat large)")
+            .unwrap()
+            .code,
+        0
+    );
+    assert!(matches!(
+        runner
+            .timeout(Duration::from_millis(250))
+            .output("/bin/sh -c 'exec /bin/sleep 5' < (cat large)"),
+        Err(Error::Timeout),
+    ));
+}
+
+#[test]
 fn nested_arithmetic_runtime_error_has_outer_coordinates() {
     let dir = Scratch::new();
     let err = dir
@@ -237,4 +375,75 @@ fn filesystem_fallbacks_validate_before_effects_and_preserve_data() {
     );
     assert!(!dir.0.join("tree").exists());
     assert!(dir.0.join("-operand").is_file());
+}
+
+#[test]
+fn rm_rejects_every_empty_or_terminal_dot_operand_before_effects() {
+    let dir = Scratch::new();
+    // Even if validation regresses, the parent in `rm -rf ..` is disposable.
+    let cwd = dir.0.join("cwd");
+    fs::create_dir_all(cwd.join("sub")).unwrap();
+    fs::write(cwd.join("keep"), b"cwd").unwrap();
+    fs::write(cwd.join("sub/keep"), b"subdir").unwrap();
+    let runner = dir.runner().current_dir(&cwd);
+    for bad in [r#""""#, ".", "..", "sub/.", "sub/.."] {
+        for earlier in ["", "keep "] {
+            let output = runner.output(&format!("rm -rf {earlier}{bad}")).unwrap();
+            assert_eq!(output.code, 1, "operand {bad}");
+            assert_eq!(fs::read(cwd.join("keep")).unwrap(), b"cwd");
+            assert_eq!(fs::read(cwd.join("sub/keep")).unwrap(), b"subdir");
+        }
+    }
+}
+
+#[test]
+fn filesystem_fallbacks_reject_empty_cp_mv_and_touch_operands() {
+    let dir = Scratch::new();
+    fs::write(dir.0.join("src"), b"source").unwrap();
+    let runner = dir.runner();
+    for source in [
+        r#"cp "" dst"#,
+        r#"cp src """#,
+        r#"mv "" dst"#,
+        r#"mv src """#,
+        r#"touch """#,
+        r#"touch dst """#,
+    ] {
+        assert_eq!(runner.output(source).unwrap().code, 1, "{source}");
+    }
+    assert!(!dir.0.join("dst").exists());
+    assert_eq!(fs::read(dir.0.join("src")).unwrap(), b"source");
+}
+
+#[cfg(unix)]
+#[test]
+fn filesystem_fallbacks_reject_link_and_special_destinations_and_strip_special_mode_bits() {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _, symlink};
+    let dir = Scratch::new();
+    let src = dir.0.join("src");
+    fs::write(&src, b"source").unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o7755)).unwrap();
+    fs::create_dir(dir.0.join("target")).unwrap();
+    symlink("target", dir.0.join("dir-link")).unwrap();
+    symlink("src", dir.0.join("file-link")).unwrap();
+    let fifo = dir.0.join("pipe");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+
+    let runner = dir.runner();
+    for source in [
+        "cp src file-link",
+        "cp src pipe",
+        "mv src dir-link",
+        "touch file-link",
+        "touch pipe",
+    ] {
+        assert_eq!(runner.output(source).unwrap().code, 1, "{source}");
+    }
+    assert!(!dir.0.join("target/src").exists());
+    assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
+    assert_eq!(runner.output("cp src copy").unwrap().code, 0);
+    assert_eq!(
+        dir.0.join("copy").metadata().unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
 }

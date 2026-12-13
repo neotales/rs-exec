@@ -109,6 +109,7 @@ struct ChildStage {
     stdout: Reader,
     stderr: Reader,
     signalled: bool,
+    signal_failed: bool,
 }
 
 impl ChildStage {
@@ -123,10 +124,21 @@ impl ChildStage {
         // Even a reaped group leader may have descendants holding pipe handles. On Windows
         // terminate the entire job explicitly: the std process-wrap job does not kill on close.
         if self.status.is_none() || matches!(self.process, ChildProcess::Wrapped(_)) {
-            let signal = self.process.child().start_kill();
-            self.signalled = !signal.is_err_and(|error| error.kind() == io::ErrorKind::Interrupted);
+            let result = self.process.child().start_kill();
+            record_signal(result, &mut self.signalled, &mut self.signal_failed);
         } else {
             self.signalled = true;
+        }
+    }
+}
+
+fn record_signal(result: io::Result<()>, signalled: &mut bool, failed: &mut bool) {
+    match result {
+        Ok(()) => *signalled = true,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+        Err(_) => {
+            *signalled = true;
+            *failed = true;
         }
     }
 }
@@ -202,6 +214,7 @@ impl Supervisor {
             stdout: Reader::default(),
             stderr: Reader::default(),
             signalled: false,
+            signal_failed: false,
         });
         let child_stage = self.children.last_mut().expect("child just registered");
         let child = child_stage.process.child();
@@ -295,12 +308,13 @@ impl Supervisor {
                 if child.status.is_none() {
                     child.status = child.process.child().try_wait().ok().flatten();
                 }
+                finished &= child.signalled;
                 finished &= child.status.is_some();
                 finished &= child.stdout.stop_if_finished();
                 finished &= child.stderr.stop_if_finished();
             }
             if finished {
-                return true;
+                return !self.children.iter().any(|child| child.signal_failed);
             }
             let remaining = CLEANUP_GRACE.saturating_sub(started.elapsed());
             if remaining.is_zero() {
@@ -441,6 +455,23 @@ fn read_chunk(reader: &mut impl PipeRead, chunk: &mut [u8]) -> io::Result<usize>
 mod tests {
     use super::*;
     use std::os::fd::{AsFd, BorrowedFd};
+
+    #[test]
+    fn signal_errors_are_distinct_from_interruption() {
+        let (mut signalled, mut failed) = (false, false);
+        record_signal(
+            Err(io::ErrorKind::Interrupted.into()),
+            &mut signalled,
+            &mut failed,
+        );
+        assert!(!signalled && !failed);
+        record_signal(
+            Err(io::ErrorKind::PermissionDenied.into()),
+            &mut signalled,
+            &mut failed,
+        );
+        assert!(signalled && failed);
+    }
 
     // The public process API does not expose a way to inject a pipe syscall failure.
     struct FailingPipe {

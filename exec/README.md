@@ -55,10 +55,14 @@ launch and includes pipe drain. A synchronous OS spawn or log hook cannot be int
 Timeouts and aborting capture limits enable Unix process groups or Windows job objects.
 Unix descendants that leave the group are outside its control. Cleanup signals stages before
 reaping and has a separate grace period; incomplete cleanup is reported as an error.
+Windows jobs currently lack kill-on-close, so host death cannot guarantee descendant termination.
+On Unix, a normal leader exit with closed pipes can leave descendants running; defining stronger
+normal-exit descendant semantics and Windows kill-on-close are tracked for 0.2.0.
 
 **Resolve a program before starting it.** `resolve_executable` accepts an absolute working
 directory, explicit `PATH` and `PATHEXT`, and ordered candidates. Run the absolute path it returns
-to avoid a second PATH search. `which` and `find` use the caller's environment.
+to avoid a second PATH search. On Windows the finder accepts only `.exe` paths to avoid
+launch-time suffix substitution. `which` and `find` use the caller's environment.
 
 Default debug and error text omit arguments, environment values, and captured bytes. Fields,
 accessors, and log hooks are deliberate ways to read that data. Redaction does not change what a

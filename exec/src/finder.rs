@@ -103,13 +103,16 @@ impl std::error::Error for ResolveError {
 /// without an extension is tried as written first, then with each valid PATHEXT suffix;
 /// absent or empty PATHEXT uses `.COM;.EXE;.BAT;.CMD`. Suffixes must be a dot followed by
 /// one or more ASCII letters or digits; invalid suffixes are ignored.
-/// The returned path is absolute but not canonicalized.
+/// Only `.exe` files are accepted on Windows; other existing kinds are denied to prevent
+/// the Windows process launcher from substituting a different `.exe`. The returned path is
+/// absolute but not canonicalized, and can still be replaced after lookup.
 ///
 /// # Errors
 ///
 /// Returns [`ResolveError::Missing`] on a miss, [`ResolveError::Denied`] when a candidate
-/// is inaccessible, and [`ResolveError::Io`] for other filesystem or input errors. Denied
-/// candidates do not prevent a later match, but other I/O errors stop the search immediately.
+/// is inaccessible or unsupported, and [`ResolveError::Io`] for other filesystem or input
+/// errors. An existing unsupported Windows file prevents probing alternate suffixes or PATH
+/// locations for that name; other I/O errors stop the search immediately.
 pub fn resolve_executable(
     cwd: &Path,
     path: Option<&OsStr>,
@@ -160,8 +163,10 @@ fn resolve_candidate(
     let mut check = |base: &Path| -> Result<Option<PathBuf>, ResolveError> {
         for variant in extensions.variants(base) {
             match check_file(&variant) {
-                Ok(true) => return Ok(Some(variant.into_owned())),
-                Ok(false) => denied = true,
+                Ok(FileCandidate::Executable) => return Ok(Some(variant.into_owned())),
+                #[cfg(windows)]
+                Ok(FileCandidate::Unsupported) => return Err(ResolveError::Denied),
+                Ok(FileCandidate::Denied) => denied = true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => denied = true,
                 Err(error) => return Err(ResolveError::Io(error)),
@@ -297,17 +302,37 @@ fn has_native_separator(value: &OsStr) -> bool {
         .any(|&byte| byte == b'/' || (cfg!(windows) && byte == b'\\'))
 }
 
-fn check_file(path: &Path) -> io::Result<bool> {
+enum FileCandidate {
+    Executable,
+    Denied,
+    #[cfg(windows)]
+    Unsupported,
+}
+
+fn check_file(path: &Path) -> io::Result<FileCandidate> {
     let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Ok(FileCandidate::Denied);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        Ok(metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Ok(FileCandidate::Denied);
+        }
     }
-    #[cfg(not(unix))]
+    // Match the literal suffix check used by Rust's Windows process launcher, not the
+    // normalized Path::extension(), which can ignore trailing separators and dot components.
+    #[cfg(windows)]
+    if !path
+        .as_os_str()
+        .as_encoded_bytes()
+        .last_chunk::<4>()
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe"))
     {
-        Ok(metadata.is_file())
+        return Ok(FileCandidate::Unsupported);
     }
+    Ok(FileCandidate::Executable)
 }
 
 #[cfg(windows)]
@@ -380,7 +405,8 @@ pub fn which(command: &str) -> Option<PathBuf> {
 /// Finds `command` using `options`.
 ///
 /// On Unix the name must match exactly and the file must have an executable bit set. On Windows
-/// each directory is tried with `PATHEXT` (default `.COM;.EXE;.BAT;.CMD` when it is unset).
+/// each directory is tried with `PATHEXT` (default `.COM;.EXE;.BAT;.CMD` when it is unset),
+/// but only `.exe` paths can be returned.
 ///
 /// An absolute path, or one containing a separator, is checked directly. Results are absolute.
 #[must_use]
@@ -593,7 +619,7 @@ fn has_windows_exec_extension<'a>(name: &'a str, extensions: &[String]) -> Optio
 }
 
 fn executable_file(path: &Path) -> bool {
-    check_file(path).unwrap_or(false)
+    matches!(check_file(path), Ok(FileCandidate::Executable))
 }
 
 fn glob_match_chars(pattern: &[char], text: &[char], case_insensitive: bool) -> bool {
