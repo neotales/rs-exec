@@ -9,6 +9,7 @@ use crate::common;
 
 const NAME: &str = "powershell";
 const SCRIPT_ARGS: [&str; 2] = ["-NoLogo", "-NoProfile"];
+const BYPASS_ARGS: [&str; 4] = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass"];
 const VARIABLE: &str = "POWERSHELL_EXE";
 
 static REGISTER: Once = Once::new();
@@ -37,6 +38,8 @@ pub fn new<'a>(args: impl IntoIterator<Item = &'a str>) -> Command {
 
 /// Builds `powershell -NoLogo -NoProfile -File <path> <args>`.
 ///
+/// Use [`file_bypass`] to opt in to execution policy bypass.
+///
 /// # Errors
 ///
 /// This constructor currently has no failure cases.
@@ -44,6 +47,24 @@ pub fn file<'a>(path: &str, args: impl IntoIterator<Item = &'a str>) -> std::io:
     let normalized = common::file_path(path);
     let path = normalized.as_ref();
     file_with_shell_args(path, SCRIPT_ARGS, args)
+}
+
+/// Builds `powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File <path> <args>`.
+///
+/// This is the explicit opt-in counterpart to [`file`]; the default helpers do not
+/// bypass the execution policy. Values after the path are subject to PowerShell
+/// script parameter binding.
+///
+/// # Errors
+///
+/// This constructor currently has no failure cases.
+pub fn file_bypass<'a>(
+    path: &str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<Command> {
+    let normalized = common::file_path(path);
+    let path = normalized.as_ref();
+    file_with_shell_args(path, BYPASS_ARGS, args)
 }
 
 /// Builds `powershell <shell_args> -File <path> <args>`.
@@ -76,6 +97,8 @@ where
 
 /// Writes source to a private file and builds `powershell -NoLogo -NoProfile -File <file> <args>`.
 ///
+/// Use [`inline_bypass`] to opt in to execution policy bypass.
+///
 /// # Errors
 ///
 /// Returns an I/O error if the private source file cannot be created or written.
@@ -84,6 +107,22 @@ pub fn inline<'a>(
     args: impl IntoIterator<Item = &'a str>,
 ) -> std::io::Result<Command> {
     inline_with_shell_args(script, SCRIPT_ARGS, args)
+}
+
+/// Writes source to a private file and builds
+/// `powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File <file> <args>`.
+///
+/// This is the explicit opt-in counterpart to [`inline`]. Script arguments use
+/// native PowerShell parameter binding.
+///
+/// # Errors
+///
+/// Returns an I/O error if the private source file cannot be created or written.
+pub fn inline_bypass<'a>(
+    script: &str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<Command> {
+    inline_with_shell_args(script, BYPASS_ARGS, args)
 }
 
 /// Writes source to a private file and builds `powershell <shell_args> -File <file> <args>`.
@@ -123,6 +162,8 @@ where
 
 /// Runs `text` as a file when it is one line ending in `.ps1`, and inline otherwise.
 ///
+/// Use [`script_bypass`] to opt in to execution policy bypass.
+///
 /// # Errors
 ///
 /// Returns an I/O error if the private source file cannot be created or written.
@@ -130,5 +171,24 @@ pub fn script<'a>(text: &str, args: impl IntoIterator<Item = &'a str>) -> std::i
     match common::script_file(text, &[".ps1"]) {
         Some(path) => file(path, args),
         None => inline(text, args),
+    }
+}
+
+/// Runs `text` as a file when it is one line ending in `.ps1`, and inline otherwise,
+/// with `-ExecutionPolicy Bypass`.
+///
+/// This is the explicit opt-in counterpart to [`script`], dispatching to
+/// [`file_bypass`] or [`inline_bypass`].
+///
+/// # Errors
+///
+/// Returns an I/O error if the private source file cannot be created or written.
+pub fn script_bypass<'a>(
+    text: &str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<Command> {
+    match common::script_file(text, &[".ps1"]) {
+        Some(path) => file_bypass(path, args),
+        None => inline_bypass(text, args),
     }
 }

@@ -9,6 +9,7 @@ use crate::common;
 
 const NAME: &str = "deno";
 const FILE_ARGS: [&str; 1] = ["run"];
+const ALLOW_ALL_ARGS: [&str; 2] = ["run", "-A"];
 const EXTENSIONS: [&str; 4] = [".js", ".mjs", ".cjs", ".ts"];
 const VARIABLE: &str = "RUN_DENO_EXE";
 
@@ -43,7 +44,8 @@ pub fn new<'a>(args: impl IntoIterator<Item = &'a str>) -> Command {
 }
 
 /// Builds `deno run <path> <args>` without granting all permissions.
-/// Use [`file_with_shell_args`] with `["run", "-A"]` to opt in to all permissions.
+/// Use [`file_allow_all`] to opt in to all permissions, or [`file_with_shell_args`]
+/// with `["run", "-A"]`.
 ///
 /// # Errors
 ///
@@ -52,6 +54,21 @@ pub fn file<'a>(path: &str, args: impl IntoIterator<Item = &'a str>) -> std::io:
     let normalized = common::file_path(path);
     let path = normalized.as_ref();
     file_with_shell_args(path, FILE_ARGS, args)
+}
+
+/// Builds `deno run -A <path> <args>`, granting all permissions (`-A`/`--allow-all`).
+///
+/// This is the explicit opt-in counterpart to [`file`]; the default helpers do not
+/// grant all permissions.
+///
+/// # Errors
+///
+/// This constructor currently has no failure cases.
+pub fn file_allow_all<'a>(
+    path: &str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<Command> {
+    file_with_shell_args(path, ALLOW_ALL_ARGS, args)
 }
 
 /// Builds `deno <shell_args> <path> <args>`.
@@ -80,6 +97,7 @@ where
 }
 
 /// Writes source to a private file and runs it without granting all permissions.
+/// Use [`inline_allow_all`] to opt in to all permissions.
 ///
 /// # Errors
 ///
@@ -89,6 +107,21 @@ pub fn inline<'a>(
     args: impl IntoIterator<Item = &'a str>,
 ) -> std::io::Result<Command> {
     inline_with_shell_args(script, FILE_ARGS, args)
+}
+
+/// Writes source to a private file and builds `deno run -A <file> <args>`,
+/// granting all permissions (`-A`/`--allow-all`).
+///
+/// This is the explicit opt-in counterpart to [`inline`].
+///
+/// # Errors
+///
+/// Returns an I/O error if the private source file cannot be created or written.
+pub fn inline_allow_all<'a>(
+    script: &str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<Command> {
+    inline_with_shell_args(script, ALLOW_ALL_ARGS, args)
 }
 
 /// Builds `deno <shell_args> <private source file> <args>`.
@@ -115,7 +148,9 @@ where
 }
 
 /// Runs `text` as a file when it is one line ending in a JavaScript extension, and inline
-/// otherwise.
+/// otherwise, without granting all permissions.
+///
+/// Use [`script_allow_all`] to opt in to all permissions.
 ///
 /// # Errors
 ///
@@ -124,5 +159,24 @@ pub fn script<'a>(text: &str, args: impl IntoIterator<Item = &'a str>) -> std::i
     match common::script_file(text, &EXTENSIONS) {
         Some(path) => file(path, args),
         None => inline(text, args),
+    }
+}
+
+/// Runs `text` as a file when it is one line ending in a JavaScript extension, and inline
+/// otherwise, granting all permissions (`-A`/`--allow-all`).
+///
+/// This is the explicit opt-in counterpart to [`script`], dispatching to
+/// [`file_allow_all`] or [`inline_allow_all`].
+///
+/// # Errors
+///
+/// Returns an I/O error if the private source file cannot be created or written.
+pub fn script_allow_all<'a>(
+    text: &str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<Command> {
+    match common::script_file(text, &EXTENSIONS) {
+        Some(path) => file_allow_all(path, args),
+        None => inline_allow_all(text, args),
     }
 }

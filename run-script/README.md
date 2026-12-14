@@ -45,6 +45,14 @@ sandbox. On Windows, opt in to PowerShell policy
 bypass by including `["-ExecutionPolicy", "Bypass"]` in the flags for `*_with_shell_args`.
 PowerShell passes source through `-File` and retains its native script parameter binding.
 
+Explicit opt-in helpers are available without changing the safe defaults: Deno's
+`deno::{file_allow_all, inline_allow_all, script_allow_all}` build `deno run -A <path> <args>`
+(`-A` is Deno's `--allow-all`), and PowerShell's
+`{pwsh,powershell}::{file_bypass, inline_bypass, script_bypass}` build
+`pwsh`/`powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File <path> <args>`. The default
+`file`, `inline`, and `script` helpers for Deno, `pwsh`, and `powershell` still do not pass `-A`
+or `-ExecutionPolicy Bypass`.
+
 **Use private temporary files for inline source.** File-backed adapters such as Go, Lua, and
 PowerShell attach the temporary file and its directory to the returned command. Managed
 execution removes both after waiting, including on failure. Dropping an unused command attempts

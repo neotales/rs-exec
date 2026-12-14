@@ -756,3 +756,229 @@ fn deno_file_with_shell_args_replaces_run_and_allow() {
     assert_eq!(arguments, ["run", "app.ts", "--x"]);
     assert!(!arguments.iter().any(|argument| argument == "-A"));
 }
+
+#[test]
+fn deno_allow_all_helpers_include_run_and_dash_a() {
+    assert_eq!(
+        args(&deno::file_allow_all("app.ts", ["--x", "y"]).unwrap()),
+        ["run", "-A", "app.ts", "--x", "y"]
+    );
+
+    let inline = deno::inline_allow_all("console.log(1)", ["data"]).unwrap();
+    let inline_args = args(&inline);
+    assert_eq!(inline_args[..2], ["run", "-A"]);
+    assert_eq!(
+        inline_args[2],
+        inline.temp_file().unwrap().to_string_lossy()
+    );
+    assert_eq!(inline_args[3], "data");
+    assert_eq!(inline_args.len(), 4);
+
+    assert_eq!(
+        args(&deno::script_allow_all("app.ts", ["--x"]).unwrap()),
+        ["run", "-A", "app.ts", "--x"]
+    );
+
+    let script_inline = deno::script_allow_all("console.log(1)", ["data"]).unwrap();
+    let script_args = args(&script_inline);
+    assert_eq!(script_args[..2], ["run", "-A"]);
+    assert_eq!(
+        script_args[2],
+        script_inline.temp_file().unwrap().to_string_lossy()
+    );
+    assert_eq!(script_args[3], "data");
+    assert_eq!(script_args.len(), 4);
+}
+
+#[test]
+fn deno_defaults_do_not_pass_dash_a() {
+    for arguments in [
+        args(&deno::file("app.ts", ["--x"]).unwrap()),
+        args(&deno::inline("console.log(1)", ["data"]).unwrap()),
+        args(&deno::script("app.ts", []).unwrap()),
+        args(&deno::script("console.log(1)", []).unwrap()),
+    ] {
+        assert!(
+            !arguments.iter().any(|argument| argument == "-A"),
+            "{arguments:?}"
+        );
+    }
+}
+
+#[test]
+fn pwsh_bypass_helpers_include_execution_policy_bypass() {
+    assert_eq!(
+        args(&pwsh::file_bypass("a.ps1", ["one", "two"]).unwrap()),
+        [
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "a.ps1",
+            "one",
+            "two"
+        ]
+    );
+
+    let inline = pwsh::inline_bypass("Write-Output hi", ["data"]).unwrap();
+    let inline_args = args(&inline);
+    assert_eq!(
+        inline_args[..5],
+        [
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File"
+        ]
+    );
+    assert_eq!(
+        inline_args[5],
+        inline.temp_file().unwrap().to_string_lossy()
+    );
+    assert_eq!(inline_args[6], "data");
+    assert_eq!(inline_args.len(), 7);
+
+    assert_eq!(
+        args(&pwsh::script_bypass("a.ps1", ["one"]).unwrap()),
+        [
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "a.ps1",
+            "one"
+        ]
+    );
+
+    let script_inline = pwsh::script_bypass("Write-Output hi", ["data"]).unwrap();
+    let script_args = args(&script_inline);
+    assert_eq!(
+        script_args[..5],
+        [
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File"
+        ]
+    );
+    assert_eq!(
+        script_args[5],
+        script_inline.temp_file().unwrap().to_string_lossy()
+    );
+    assert_eq!(script_args[6], "data");
+    assert_eq!(script_args.len(), 7);
+}
+
+#[test]
+fn pwsh_defaults_do_not_bypass_execution_policy() {
+    for arguments in [
+        args(&pwsh::file("a.ps1", []).unwrap()),
+        args(&pwsh::inline("Write-Output hi", []).unwrap()),
+        args(&pwsh::script("a.ps1", []).unwrap()),
+        args(&pwsh::script("Write-Output hi", []).unwrap()),
+    ] {
+        assert!(
+            !arguments
+                .windows(2)
+                .any(|pair| pair == ["-ExecutionPolicy", "Bypass"]),
+            "{arguments:?}"
+        );
+        assert!(
+            !arguments.iter().any(|argument| argument == "Bypass"),
+            "{arguments:?}"
+        );
+    }
+}
+
+#[test]
+fn powershell_bypass_helpers_include_execution_policy_bypass() {
+    assert_eq!(
+        args(&powershell::file_bypass("a.ps1", ["one", "two"]).unwrap()),
+        [
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "a.ps1",
+            "one",
+            "two"
+        ]
+    );
+
+    let inline = powershell::inline_bypass("Write-Output hi", ["data"]).unwrap();
+    let inline_args = args(&inline);
+    assert_eq!(
+        inline_args[..5],
+        [
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File"
+        ]
+    );
+    assert_eq!(
+        inline_args[5],
+        inline.temp_file().unwrap().to_string_lossy()
+    );
+    assert_eq!(inline_args[6], "data");
+    assert_eq!(inline_args.len(), 7);
+
+    assert_eq!(
+        args(&powershell::script_bypass("a.ps1", ["one"]).unwrap()),
+        [
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "a.ps1",
+            "one"
+        ]
+    );
+
+    let script_inline = powershell::script_bypass("Write-Output hi", ["data"]).unwrap();
+    let script_args = args(&script_inline);
+    assert_eq!(
+        script_args[..5],
+        [
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File"
+        ]
+    );
+    assert_eq!(
+        script_args[5],
+        script_inline.temp_file().unwrap().to_string_lossy()
+    );
+    assert_eq!(script_args[6], "data");
+    assert_eq!(script_args.len(), 7);
+}
+
+#[test]
+fn powershell_defaults_do_not_bypass_execution_policy() {
+    for arguments in [
+        args(&powershell::file("a.ps1", []).unwrap()),
+        args(&powershell::inline("Write-Output hi", []).unwrap()),
+        args(&powershell::script("a.ps1", []).unwrap()),
+        args(&powershell::script("Write-Output hi", []).unwrap()),
+    ] {
+        assert!(
+            !arguments
+                .windows(2)
+                .any(|pair| pair == ["-ExecutionPolicy", "Bypass"]),
+            "{arguments:?}"
+        );
+        assert!(
+            !arguments.iter().any(|argument| argument == "Bypass"),
+            "{arguments:?}"
+        );
+    }
+}

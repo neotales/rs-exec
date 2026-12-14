@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1
+
+### neotales-run-script
+
+- Added explicit opt-in helpers: `deno::{file_allow_all, inline_allow_all, script_allow_all}`
+  build `deno run -A ...`, and `{pwsh,powershell}::{file_bypass, inline_bypass, script_bypass}`
+  build `-NoLogo -NoProfile -ExecutionPolicy Bypass -File ...`. The safe defaults (`file`,
+  `inline`, `script`) are unchanged and still do not pass `-A` or `-ExecutionPolicy Bypass`.
+
 ## 0.1.0
 
 All three crates graduate together. Upgrade them in one change: both script crates require
