@@ -58,7 +58,7 @@ pub fn file<'a>(path: &str, args: impl IntoIterator<Item = &'a str>) -> std::io:
 
 /// Builds `pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File <path> <args>`.
 ///
-/// This is the explicit opt-in counterpart to [`file`]; the default helpers do not
+/// This is the explicit opt-in counterpart to [`file()`]; the default helpers do not
 /// bypass the execution policy. Values after the path are subject to PowerShell
 /// script parameter binding.
 ///

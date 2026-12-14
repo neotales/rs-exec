@@ -58,7 +58,7 @@ pub fn file<'a>(path: &str, args: impl IntoIterator<Item = &'a str>) -> std::io:
 
 /// Builds `deno run -A <path> <args>`, granting all permissions (`-A`/`--allow-all`).
 ///
-/// This is the explicit opt-in counterpart to [`file`]; the default helpers do not
+/// This is the explicit opt-in counterpart to [`file()`]; the default helpers do not
 /// grant all permissions.
 ///
 /// # Errors
