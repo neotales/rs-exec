@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
@@ -568,6 +568,7 @@ impl ExecState {
     fn run_external_pipeline(&mut self, exprs: &[&CommandExpr]) -> Result<i32, Error> {
         let mut writers = WriterGuard::default();
         let mut built: Vec<Command> = Vec::with_capacity(exprs.len());
+        let mut append_drains: Vec<AppendDrain> = Vec::new();
         let last_idx = exprs.len() - 1;
 
         for (index, expr) in exprs.iter().enumerate() {
@@ -579,7 +580,7 @@ impl ExecState {
                 None
             };
             let program = self.expand_word(&expr.words[0])?;
-            let item = self.build_external_command(
+            let mut item = self.build_external_command(
                 &program,
                 &expr.words[1..],
                 &expr.redirects,
@@ -588,6 +589,7 @@ impl ExecState {
                 piped_in,
                 &mut writers,
             )?;
+            append_drains.extend(item.take_append_drains());
             built.push(item.command);
         }
 
@@ -603,7 +605,11 @@ impl ExecState {
 
         let result = exec_pipe.exec();
         writers.join_all();
+        // As in `run_command`: never block joining drains after a failed
+        // or timed-out execution; detach them and surface the exec error.
+        let drain_result = finish_append_drains(append_drains, result.is_ok());
         let output = result?;
+        drain_result?;
 
         if self.capture_stdout {
             append_output(&mut self.stdout, output.stdout, self.max_output_bytes);
@@ -896,10 +902,17 @@ impl ExecState {
         if let Some(limit) = self.max_output_bytes {
             built.command = built.command.max_output_bytes(limit);
         }
+        let append_drains = built.take_append_drains();
 
         let result = built.command.exec();
         writers.join_all();
+        // Join the append drains only when execution completed: a timeout
+        // or other execution error must return promptly, so on that path
+        // the drains are detached (their pipe closes when the supervised
+        // child tree is killed) instead of being joined here.
+        let drain_result = finish_append_drains(append_drains, result.is_ok());
         let output = result?;
+        drain_result?;
 
         if self.capture_stdout && !built.has_stdout_redirect {
             append_output(&mut self.stdout, output.stdout, self.max_output_bytes);
@@ -935,6 +948,7 @@ impl ExecState {
         let mut has_stdin_redirect = false;
         let mut has_stdout_redirect = false;
         let mut has_stderr_redirect = false;
+        let mut append_drains: Vec<AppendDrain> = Vec::new();
 
         for redirect in redirects {
             match redirect {
@@ -944,8 +958,9 @@ impl ExecState {
                     has_stdout_redirect = true;
                 }
                 Redirect::StdoutAppend(word) => {
-                    let file = self.open_write_file(word, true)?;
-                    cmd = cmd.stdout(Stdio::from(file));
+                    let path = self.resolve_redirect_path(word)?;
+                    let file = open_write_target(&path, true)?;
+                    cmd = cmd.stdout(append_stdio(file, path, &mut append_drains)?);
                     has_stdout_redirect = true;
                 }
                 Redirect::StderrCreate(word) => {
@@ -954,8 +969,9 @@ impl ExecState {
                     has_stderr_redirect = true;
                 }
                 Redirect::StderrAppend(word) => {
-                    let file = self.open_write_file(word, true)?;
-                    cmd = cmd.stderr(Stdio::from(file));
+                    let path = self.resolve_redirect_path(word)?;
+                    let file = open_write_target(&path, true)?;
+                    cmd = cmd.stderr(append_stdio(file, path, &mut append_drains)?);
                     has_stderr_redirect = true;
                 }
                 Redirect::StdinFile(word) => {
@@ -1002,6 +1018,7 @@ impl ExecState {
             command: cmd,
             has_stdout_redirect,
             has_stderr_redirect,
+            append_drains,
         })
     }
 
@@ -1460,6 +1477,109 @@ struct BuiltCommand {
     command: Command,
     has_stdout_redirect: bool,
     has_stderr_redirect: bool,
+    append_drains: Vec<AppendDrain>,
+}
+
+impl BuiltCommand {
+    fn take_append_drains(&mut self) -> Vec<AppendDrain> {
+        std::mem::take(&mut self.append_drains)
+    }
+}
+
+/// A supervised parent-side drain feeding one Windows append sink.
+///
+/// On Windows an append target is opened append-only (`FILE_APPEND_DATA`
+/// without `FILE_WRITE_DATA`): this process can write through it, and the
+/// kernel appends every write at EOF, but a child inheriting it as stdout
+/// or stderr rejects it as not writable (`EBADF`, e.g. MSYS2 `echo`). For
+/// external children the child therefore receives a pipe instead, and this
+/// drain concurrently copies pipe chunks to the append-only handle —
+/// streaming, with no post-exit buffering through `Command::output`
+/// capture. The thread is joined only after successful execution (see
+/// [`finish_append_drains`]); dropping the handle detaches it.
+struct AppendDrain {
+    path: PathBuf,
+    handle: Option<JoinHandle<io::Result<()>>>,
+}
+
+/// Finishes append drains at the end of an execution.
+///
+/// When the execution completed, block until every drain reaches pipe EOF
+/// and propagate the first write/read failure as an I/O error. When it did
+/// not (spawn failure, wait failure, termination, deadline), detach the
+/// drains instead of joining them: joining could block on a pipe whose
+/// write end a descendant still holds, whereas the supervised child tree
+/// has been killed and the detached drain ends — still appending any
+/// buffered bytes — once the pipe closes. The execution error takes
+/// precedence and is returned by the caller.
+fn finish_append_drains(drains: Vec<AppendDrain>, completed: bool) -> Result<(), Error> {
+    let mut first_error: Option<Error> = None;
+    for mut drain in drains {
+        let Some(handle) = drain.handle.take() else {
+            continue;
+        };
+        if !completed {
+            drop(handle);
+            continue;
+        }
+        let result = match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::other("append drain thread stopped")),
+        };
+        if let Err(source) = result
+            && first_error.is_none()
+        {
+            first_error = Some(Error::Io {
+                path: Some(drain.path.clone()),
+                source,
+            });
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// The stdio an external child writes append-redirected output through.
+///
+/// On Windows: the write end of a fresh pipe, with a drain thread copying
+/// the read end to the append-only `file` concurrently (see
+/// [`AppendDrain`]). Elsewhere: the append file itself — POSIX `O_APPEND`
+/// handles are inherited safely by every child, so no drain is needed.
+#[cfg(windows)]
+fn append_stdio(file: File, path: PathBuf, drains: &mut Vec<AppendDrain>) -> Result<Stdio, Error> {
+    const CHUNK: usize = 8192;
+    let (mut reader, writer) =
+        std::io::pipe().map_err(|source| Error::Io { path: None, source })?;
+    let handle = thread::Builder::new()
+        .spawn(move || -> io::Result<()> {
+            let mut file = file;
+            let mut chunk = [0_u8; CHUNK];
+            loop {
+                match std::io::Read::read(&mut reader, &mut chunk) {
+                    Ok(0) => return Ok(()),
+                    Ok(count) => file.write_all(&chunk[..count])?,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        })
+        .map_err(|source| Error::Io { path: None, source })?;
+    drains.push(AppendDrain {
+        path,
+        handle: Some(handle),
+    });
+    Ok(Stdio::from(writer))
+}
+
+// The Windows twin below can fail to create the pipe or drain thread, so
+// both share the `Result` signature the callers use.
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn append_stdio(
+    file: File,
+    _path: PathBuf,
+    _drains: &mut Vec<AppendDrain>,
+) -> Result<Stdio, Error> {
+    Ok(Stdio::from(file))
 }
 
 #[derive(Default)]
