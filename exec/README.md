@@ -90,7 +90,9 @@ assert_eq!(out.stages.len(), 3);
 **Choose what the process sees.** `exec()` keeps `std::process::Command` defaults or whatever you
 configured via `.stdin()`, `.stdout()`, and `.stderr()`, `run()` inherits all three, `quiet()`
 discards all three, `output()` captures, and `spawn()` / `status()` expose the standard handle and
-exit status directly.
+exit status directly. A stream routed with `.stdout_sink(...)` / `.stderr_sink(...)` instead is
+supervised by this crate: honored by `exec()` and `output()`, rejected explicitly by `spawn()` and
+`status()`, and overridden by the forced streams of `run()` and `quiet()`.
 
 ```rust,no_run
 use neotales_exec::Command;
@@ -99,9 +101,11 @@ let status = Command::new("make").arg("test").exec().unwrap();
 status.to_error().unwrap();
 ```
 
-**Log every spawn with disposable handles.** `add_logger` attaches a global or per-command hook that
-fires once per process, immediately before it starts, and gets a snapshot with no environment in it.
-Call `.detach()` on the returned `LoggerHandle` to stop intercepting future spawns.
+**Log every execution with disposable handles.** `add_logger` attaches a global or per-command hook that
+fires once per execution, immediately before it starts — or once per
+`try_into_std_for_spawn` conversion, which is the log event rather than the eventual std spawn —
+and gets a snapshot with no environment in it.
+Call `.detach()` on the returned `LoggerHandle` to stop intercepting future executions.
 
 ```rust
 use neotales_exec::{Command, CommandView, add_logger};
@@ -120,6 +124,33 @@ handle.detach();
 
 // Nothing runs until output(), exec(), run(), quiet(), spawn(), or status() is called.
 let _command = command.disable_logger();
+```
+
+**Hand a command to your own spawner.** `try_into_std_for_spawn()` consumes a command and returns a
+`PreparedSpawn` holding the exact `std::process::Command` (program, arguments including Windows
+raw-argument markers, environment, working directory, and stdio) plus any `with_temp_file`
+metadata. Validation happens before hooks fire: active sinks and effective timeouts, output limits,
+or isolation that a std command cannot enforce are rejected with a typed
+`Error::UnsupportedConversion` instead of being silently dropped — call `.ignore_defaults()` first
+if you deliberately want the historical raw-spawn semantics, ignoring global defaults. Hooks fire
+exactly once, at conversion: call it immediately before handing the std command to your spawner
+(for example `process_wrap` under a job object), spawn it once, and do not mutate the logged
+program, args, or cwd afterwards; later std spawns are not intercepted.
+
+```rust,no_run
+use neotales_exec::Command;
+
+let prepared = Command::new("make")
+    .arg("test")
+    .ignore_defaults()
+    .try_into_std_for_spawn()
+    .unwrap();
+let _held_temp_file = &prepared.temporary_file; // caller-owned; never deleted by conversion
+
+let mut wrapped = process_wrap::std::CommandWrap::from(prepared.command);
+#[cfg(windows)]
+wrapped.wrap(process_wrap::std::JobObject);
+let _child = wrapped.spawn().unwrap();
 ```
 
 **Resolve tools by name or pattern.** `find` checks the registered environment variable, then an

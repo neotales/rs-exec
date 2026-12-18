@@ -912,9 +912,12 @@ impl Command {
         self.stderr_sink.take()
     }
 
-    /// How many sink streams this command carries (0, 1, or 2).
-    pub(crate) fn sink_count(&self) -> usize {
-        usize::from(self.stdout_sink.is_some()) + usize::from(self.stderr_sink.is_some())
+    pub(crate) fn has_stdout_sink(&self) -> bool {
+        self.stdout_sink.is_some()
+    }
+
+    pub(crate) fn has_stderr_sink(&self) -> bool {
+        self.stderr_sink.is_some()
     }
 
     /// The first sink stream present, for budget and support errors.

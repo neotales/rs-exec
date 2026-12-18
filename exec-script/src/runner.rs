@@ -1521,15 +1521,15 @@ enum FinalRoute {
 
 /// Attaches the final route for one stream to the command.
 ///
-/// Append targets are handed to core as supervised sinks on every
-/// platform rather than inherited as child stdio. On Windows that is
-/// required: an append-only handle (`FILE_APPEND_DATA` without
-/// `FILE_WRITE_DATA`) cannot be inherited — the child rejects it as not
-/// writable (`EBADF`, e.g. MSYS2 `echo`) even though this process writes
-/// through it fine, with the kernel appending at EOF. Routing uniformly
-/// through core sinks keeps one supervision contract everywhere: the
-/// parent-owned handle is written only by core's joined sink workers, so
-/// deadlines apply through pipe EOF and no writer outlives the execution.
+/// On Windows an append target is handed to core as a supervised sink:
+/// the append-only handle (`FILE_APPEND_DATA` without `FILE_WRITE_DATA`)
+/// stays in this process — the kernel appends every parent write at EOF —
+/// because a child inheriting it as stdout/stderr rejects it as not
+/// writable (`EBADF`, e.g. MSYS2 `echo`). Core drains the child's pipe
+/// into that handle under supervision, joined before execution returns.
+/// On Unix the `O_APPEND` file is inherited directly as child stdio, so
+/// the child observes a regular append file (seekable, lockable) exactly
+/// as a shell redirect would present it.
 fn apply_final_route(
     cmd: Command,
     route: FinalRoute,
@@ -1546,6 +1546,7 @@ fn apply_final_route(
     }
 }
 
+#[cfg(windows)]
 fn append_command(
     cmd: Command,
     file: File,
@@ -1562,6 +1563,21 @@ fn append_command(
     match stream {
         OutputStream::Stdout => cmd.stdout_sink(file),
         OutputStream::Stderr => cmd.stderr_sink(file),
+    }
+}
+
+#[cfg(not(windows))]
+fn append_command(
+    cmd: Command,
+    file: File,
+    _path: PathBuf,
+    stream: OutputStream,
+    _stage: usize,
+    _sinks: &mut Vec<SinkPath>,
+) -> Command {
+    match stream {
+        OutputStream::Stdout => cmd.stdout(Stdio::from(file)),
+        OutputStream::Stderr => cmd.stderr(Stdio::from(file)),
     }
 }
 
@@ -1852,4 +1868,82 @@ fn strip_cr(bytes: &[u8]) -> String {
         _ => bytes,
     };
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sink_error(stage: usize, stream: OutputStream) -> Error {
+        Error::Exec(neotales_exec::Error::Sink {
+            stage,
+            program: "echo".into(),
+            stream,
+            source: std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full"),
+        })
+    }
+
+    #[test]
+    fn map_sink_error_attributes_by_stage_and_stream_preserving_chain() {
+        let sinks = vec![
+            SinkPath {
+                stage: 0,
+                stream: OutputStream::Stdout,
+                path: PathBuf::from("a.log"),
+            },
+            SinkPath {
+                stage: 1,
+                stream: OutputStream::Stdout,
+                path: PathBuf::from("b.log"),
+            },
+            SinkPath {
+                stage: 1,
+                stream: OutputStream::Stderr,
+                path: PathBuf::from("c.log"),
+            },
+        ];
+
+        // Same program name at two stages: stage-exact attribution.
+        let mapped = map_sink_error(sink_error(1, OutputStream::Stdout), &sinks);
+        let Error::Sink {
+            path,
+            stream,
+            source,
+        } = &mapped
+        else {
+            panic!("expected script sink error, got {mapped:?}");
+        };
+        assert_eq!(path, &PathBuf::from("b.log"));
+        assert_eq!(*stream, OutputStream::Stdout);
+        // Full chain: script Sink -> core Sink -> io cause.
+        let core = std::error::Error::source(&mapped).expect("core error source");
+        assert!(
+            core.to_string().contains("echo"),
+            "core error retains program: {core}"
+        );
+        let cause = core.source().expect("io cause below core error");
+        assert_eq!(cause.to_string(), "disk full");
+        let neotales_exec::Error::Sink { program, .. } = source.as_ref() else {
+            panic!("source must be the core sink error");
+        };
+        assert_eq!(program, "echo");
+
+        // Unmatched stage and non-sink errors pass through untouched.
+        let unmatched = sink_error(9, OutputStream::Stdout);
+        assert!(matches!(
+            map_sink_error(unmatched, &sinks),
+            Error::Exec(neotales_exec::Error::Sink { stage: 9, .. })
+        ));
+        let spawn = Error::Exec(neotales_exec::Error::Sink {
+            stage: 1,
+            program: "echo".into(),
+            stream: OutputStream::Stderr,
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        });
+        let mapped = map_sink_error(spawn, &sinks);
+        assert!(
+            matches!(&mapped, Error::Sink { path, .. } if path == &PathBuf::from("c.log")),
+            "stderr sink must attribute to its own path, got {mapped:?}"
+        );
+    }
 }

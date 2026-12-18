@@ -160,6 +160,13 @@ assert!(rendered.contains("RELEASE"));
 `stdout` and `stderr` bytes while continuing to drain subprocess pipes, and format `Runner` or
 `ScriptOutput` safely with `{:?}` without exposing environment values.
 
+**Append redirections by platform.** Every redirect target is opened in source order, and only the
+final route per stream receives output. On Unix an external command inherits the append file
+directly. On Windows the append-only parent handle cannot be inherited (children reject it as not
+writable), so the child receives a supervised pipe that `neotales-exec` drains into the append-only
+handle — deadlines apply through pipe EOF, every worker is joined before the command returns, and
+sink failures surface as `Error::Sink` carrying the path plus the full core error chain.
+
 **Default `.vrun` extension (configurable).** `Runner::run_script` and `Runner::output_script`
 treat single-line inputs ending in `.vrun` as file paths, and callers can override the extension
 with `Runner::extension(".myext")`.

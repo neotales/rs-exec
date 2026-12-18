@@ -95,15 +95,6 @@ fn read_normalized(dir: &Scratch, name: &str) -> String {
         .replace("\r\n", "\n")
 }
 
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
 #[cfg(windows)]
 fn pid_alive(pid: u32) -> bool {
     let Ok(output) = std::process::Command::new("tasklist")
@@ -113,11 +104,6 @@ fn pid_alive(pid: u32) -> bool {
         return false;
     };
     String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn pid_alive(_pid: u32) -> bool {
-    true
 }
 
 /// Whether a real `echo` executable is available. On Windows its absence
@@ -516,6 +502,11 @@ fn append_deadline_returns_promptly_and_preserves_seed() {
     );
 }
 
+// Windows-only: supervised sink pipes make the deadline apply through
+// EOF. On Unix the child inherits the append file directly, so leader
+// exit completes the command while a descendant legitimately keeps the
+// inherited fd open — the pre-existing shell-like contract.
+#[cfg(windows)]
 #[test]
 fn append_descendant_holding_pipe_times_out_at_deadline() {
     let _guard = serial();
@@ -673,47 +664,92 @@ fn append_simultaneous_large_stdout_and_stderr() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn append_sink_write_failure_kills_sleeping_child_promptly() {
-    let _guard = serial();
-    let dir = Scratch::new();
-    // /dev/full accepts opens but fails every write with ENOSPC: a
-    // deterministic injected sink failure. The child sleeps after
-    // writing, so only early sink-failure supervision can end the run
-    // promptly and surface the sink error instead of waiting it out.
-    let started = Instant::now();
-    let result = fixture_runner(&dir)
-        .env("APPEND_FIXTURE_PREFIX", "out")
-        .env("APPEND_FIXTURE_COUNT", "1")
-        .env("APPEND_FIXTURE_SLEEP_MS", "10000")
-        .output(r#""$CHILD" --ignored --exact append_fixture --nocapture >> /dev/full"#);
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "sink failure was not supervised promptly ({elapsed:?})"
-    );
-    // The script error keeps the full chain: sink path and stream here,
-    // wrapping the core sink error (program, stream, ENOSPC cause) below.
-    assert!(
-        matches!(
-            &result,
-            Err(Error::Sink {
-                path,
-                stream: neotales_exec::OutputStream::Stdout,
-                source,
-            }) if path.to_str().is_some_and(|p| p.ends_with("full"))
-                && matches!(
-                    source.as_ref(),
-                    neotales_exec::Error::Sink { .. }
-                )
-        ),
-        "expected chained sink error for /dev/full, got {result:?}"
-    );
-    if let Err(Error::Sink { source, .. }) = &result {
-        assert!(
-            std::error::Error::source(source.as_ref()).is_some(),
-            "core sink error must retain its io cause"
-        );
+/// Locates the actual Git for Windows `usr/bin/echo.exe` by stable
+/// installation discovery: the standard per-machine (`Program Files`,
+/// `Program Files (x86)`) and per-user (`%LOCALAPPDATA%\Programs\Git`)
+/// install roots, then an `echo` already on `PATH`. Fails loudly when
+/// none exists — this lane must provision Git for Windows, not skip.
+#[cfg(windows)]
+fn discover_git_for_windows_echo() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(root) = std::env::var(var) {
+            candidates.push(PathBuf::from(root).join(r"Git\usr\bin\echo.exe"));
+        }
     }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join(r"Programs\Git\usr\bin\echo.exe"));
+    }
+    if let Some(on_path) = which("echo") {
+        candidates.push(on_path);
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .expect(
+            "Git for Windows usr/bin/echo.exe not found in stable install locations \
+             (Program Files/Git, Program Files (x86)/Git, %LOCALAPPDATA%/Programs/Git) \
+             or on PATH; the Windows append lane must provision Git for Windows",
+        )
+}
+
+/// The original Windows repro, proven with one binary: the MSYS2 echo
+/// that rejects a directly inherited append-only handle (EBADF, the
+/// pre-fix routing) must succeed through the runner's supervised sink
+/// routing. The control half fails loudly if the discovered binary is
+/// not the rejecting kind, so this test cannot pass vacuously.
+#[cfg(windows)]
+#[test]
+fn windows_msys_echo_rejects_direct_append_handle_but_succeeds_via_runner() {
+    let _guard = serial();
+    let echo = discover_git_for_windows_echo();
+    let dir = Scratch::new();
+
+    // Control: hand the echo process an append-only file handle directly,
+    // as pre-fix routing did. It must fail EBADF and leave the seed.
+    let control_path = dir.path("control.log");
+    fs::write(&control_path, b"seed\n").unwrap();
+    let control_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&control_path)
+        .expect("open append-only control file");
+    let control = std::process::Command::new(&echo)
+        .arg("control")
+        .stdout(control_file)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("run control echo");
+    let control_stderr = String::from_utf8_lossy(&control.stderr);
+    assert!(
+        !control.status.success(),
+        "control echo unexpectedly accepted an append-only handle \
+         (is {} really the MSYS2/C-runtime echo?): status {:?}, stderr {control_stderr:?}",
+        echo.display(),
+        control.status
+    );
+    assert!(
+        control_stderr.contains("Bad file descriptor"),
+        "expected EBADF evidence from control echo, got stderr {control_stderr:?} \
+         (is {} really the MSYS2/C-runtime echo?)",
+        echo.display()
+    );
+    assert_eq!(
+        fs::read_to_string(&control_path).unwrap(),
+        "seed\n",
+        "control append must not write or truncate"
+    );
+
+    // Fixed path: the same binary through the runner (supervised sink).
+    fs::write(dir.path("app.log"), b"seed\n").unwrap();
+    let echo_text = echo.to_str().expect("echo path is UTF-8");
+    let result = Runner::new()
+        .current_dir(&dir.0)
+        .env("ECHO_BIN", echo_text)
+        .fail_fast(true)
+        .output("\"$ECHO_BIN\" forced >> forced.log\n\"$ECHO_BIN\" second >> app.log")
+        .expect("run fixed echo appends");
+    assert!(result.is_ok(), "stderr: {}", result.error_text());
+    assert_eq!(read_normalized(&dir, "forced.log"), "forced\n");
+    assert_eq!(read_normalized(&dir, "app.log"), "seed\nsecond\n");
 }

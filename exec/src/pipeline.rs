@@ -719,26 +719,36 @@ fn execute(
 
 /// Validates the per-execution sink budget before anything spawns: no
 /// process, no hook, and no reader thread starts for an over-budget
-/// execution. Returns the total number of configured sink streams.
+/// execution. The error attributes the exact stage and stream that
+/// crosses the cap (stdout counted before stderr within a stage), not
+/// merely the first sink configured. Returns the total sink count.
 fn validate_sink_budget(stages: &[Command]) -> Result<usize, Error> {
-    let total: usize = stages.iter().map(Command::sink_count).sum();
-    if total <= MAX_SINK_STREAMS {
-        return Ok(total);
+    let mut total = 0usize;
+    for (stage_index, stage) in stages.iter().enumerate() {
+        for stream in [OutputStream::Stdout, OutputStream::Stderr] {
+            let present = match stream {
+                OutputStream::Stdout => stage.has_stdout_sink(),
+                OutputStream::Stderr => stage.has_stderr_sink(),
+            };
+            if present {
+                total += 1;
+                if total > MAX_SINK_STREAMS {
+                    return Err(Error::Sink {
+                        stage: stage_index,
+                        program: stage.get_program().to_os_string(),
+                        stream,
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "too many sink streams: limit {MAX_SINK_STREAMS} per execution"
+                            ),
+                        ),
+                    });
+                }
+            }
+        }
     }
-    let (stage_index, stream) = stages
-        .iter()
-        .enumerate()
-        .find_map(|(index, stage)| stage.first_sink_stream().map(|stream| (index, stream)))
-        .expect("budget exceeded implies at least one sink");
-    Err(Error::Sink {
-        stage: stage_index,
-        program: stages[stage_index].get_program().to_os_string(),
-        stream,
-        source: io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("too many sink streams: limit {MAX_SINK_STREAMS} per execution"),
-        ),
-    })
+    Ok(total)
 }
 
 /// Joins every spawned reader, returning captured stderr per stage and
@@ -751,7 +761,7 @@ fn join_readers(
 ) -> (Vec<CapturedStream>, CapturedStream) {
     let SpawnedPipeline {
         stderr_readers,
-        mut stdout_readers,
+        stdout_readers,
         ..
     } = spawned;
     let mut stage_stderr: Vec<CapturedStream> = Vec::with_capacity(stderr_readers.len());
@@ -765,20 +775,25 @@ fn join_readers(
             None => CapturedStream::default(),
         });
     }
-    let last_stdout = match stdout_readers.pop().flatten() {
-        Some(StreamReader::Capture(handle)) => finish(handle),
-        Some(StreamReader::Sink(handle)) => {
-            finish_sink(
-                handle,
-                failure,
-                last_index,
-                OutputStream::Stdout,
-                &stages[last_index],
-            );
-            CapturedStream::default()
+    // Join *every* stdout reader, not just the last stage's: a middle
+    // stage's sink worker must never be detached by dropping its handle,
+    // or it could keep writing after this execution returns. Only the
+    // last stage's capture is retained.
+    let mut last_stdout = CapturedStream::default();
+    for (index, reader) in stdout_readers.into_iter().enumerate() {
+        match reader {
+            Some(StreamReader::Capture(handle)) => {
+                let captured = finish(handle);
+                if index == last_index {
+                    last_stdout = captured;
+                }
+            }
+            Some(StreamReader::Sink(handle)) => {
+                finish_sink(handle, failure, index, OutputStream::Stdout, &stages[index]);
+            }
+            None => {}
         }
-        None => CapturedStream::default(),
-    };
+    }
     (stage_stderr, last_stdout)
 }
 

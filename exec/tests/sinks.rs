@@ -608,16 +608,102 @@ fn sink_budget_is_validated_before_any_spawn() {
         pipeline = pipeline.pipe(sink_stage());
     }
     let result = pipeline.exec();
+    // Streams are counted stage by stage (stdout before stderr): stages
+    // 0..32 contribute exactly 64, so the over-limit stream is stage 32's
+    // stdout — the error must attribute that stream, not the first sink.
     assert!(
         matches!(
             result,
             Err(Error::Sink {
-                stage: 0,
+                stage: 32,
                 stream: OutputStream::Stdout,
                 ref source,
                 ..
             }) if source.kind() == io::ErrorKind::InvalidInput
         ),
         "over-budget execution must fail before spawn (not Spawn), got {result:?}"
+    );
+}
+
+#[test]
+fn middle_stage_blocked_sink_is_joined_before_failure_return() {
+    // Regression: only joining the *last* stdout reader detached middle
+    // sink workers on failure paths. A blocked middle-stage writer must
+    // hold the execution open until released, even past the deadline
+    // that killed both stages, and must write nothing after return.
+    let dir = Scratch::new();
+    let sink = BlockedSink::new();
+    let releaser = sink.clone();
+    let stage_one = fixture_command()
+        .env("SINK_FIXTURE_PREFIX", "out")
+        .env("SINK_FIXTURE_COUNT", "1")
+        .env("SINK_FIXTURE_SLEEP_MS", "2000")
+        .timeout(Duration::from_millis(300))
+        .stdout_sink(sink);
+    let stage_two = fixture_command()
+        .env(
+            "SINK_FIXTURE_STDIN_TO",
+            dir.path("downstream.stdin").to_str().unwrap(),
+        )
+        .env("SINK_FIXTURE_COUNT", "0");
+    let pipeline = stage_one.pipe(stage_two);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let label = match pipeline.exec() {
+            Ok(output) => format!("ok:{}", output.code),
+            Err(Error::TimedOut { .. }) => "timed-out".to_owned(),
+            Err(Error::Sink { stage, .. }) => format!("sink:{stage}"),
+            Err(other) => format!("other:{other}"),
+        };
+        let _ = tx.send(label);
+    });
+
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(1500)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "execution returned while the middle-stage sink was still blocked"
+    );
+    releaser.release();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok("timed-out".to_owned()),
+        "deadline remains the initiating failure after release"
+    );
+    let written = releaser.written();
+    assert!(
+        written
+            .windows(expected_payload("out", 1).len())
+            .any(|window| window == expected_payload("out", 1).as_bytes()),
+        "middle payload must land before return, got {written:?}"
+    );
+    let settled_len = written.len();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(releaser.written().len(), settled_len, "wrote after return");
+}
+
+#[test]
+fn middle_stage_failing_sink_attributes_to_its_stage() {
+    let started = Instant::now();
+    let result = fixture_command()
+        .env("SINK_FIXTURE_PREFIX", "out")
+        .env("SINK_FIXTURE_COUNT", "4")
+        .env("SINK_FIXTURE_SLEEP_MS", "10000")
+        .stdout_sink(FailAfterSink {
+            budget: Arc::new(AtomicUsize::new(0)),
+        })
+        .pipe(fixture_command().env("SINK_FIXTURE_COUNT", "0"))
+        .exec();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    assert!(
+        matches!(
+            result,
+            Err(Error::Sink {
+                stage: 0,
+                stream: OutputStream::Stdout,
+                ..
+            })
+        ),
+        "expected stage-0 sink error, got {result:?} after {elapsed:?}"
     );
 }
