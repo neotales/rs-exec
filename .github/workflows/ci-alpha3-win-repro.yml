@@ -80,5 +80,9 @@ jobs:
       - name: append_redirects (locked, native)
         run: cargo test --locked -p neotales-exec-script --test append_redirects
 
+      # Diagnostic lane: always collect the second command's outcome even
+      # when append_redirects fails, so one push reports both on both OSes.
+      # A failed earlier step still fails the job.
       - name: sinks and spawn_conversion (locked, native)
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p neotales-exec --test sinks --test spawn_conversion
