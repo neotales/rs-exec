@@ -502,11 +502,17 @@ fn conversion_preserves_env_cwd_and_stdio_through_real_child() {
         content.contains("echo=hello-env\n"),
         "env did not reach child: {content:?}"
     );
+    // Compare canonical forms: e.g. macOS temp dirs under /var are
+    // reported by the child as /private/var/...
+    let expected_cwd = fs::canonicalize(&dir.0)
+        .expect("canonical scratch dir")
+        .display()
+        .to_string();
     assert!(
         content
             .lines()
-            .any(|line| line == format!("cwd={}", dir.0.display())),
-        "cwd did not reach child: {content:?}"
+            .any(|line| line == format!("cwd={expected_cwd}")),
+        "cwd did not reach child (expected {expected_cwd:?}): {content:?}"
     );
 
     // stdin redirection through conversion.
