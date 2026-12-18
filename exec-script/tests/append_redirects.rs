@@ -581,26 +581,65 @@ fn append_descendant_holding_pipe_times_out_at_deadline() {
 #[test]
 fn append_failed_spawn_in_pipeline_leaves_no_post_return_writes() {
     let _guard = serial();
-    if !require_echo() {
-        return;
-    }
     let dir = Scratch::new();
     fs::write(dir.path("out.log"), b"seed\n").unwrap();
+
+    // Deterministic controlled worker: a copy of this test binary under a
+    // static program name (so the pipeline takes the external fast path),
+    // whose fixture signals readiness and then waits for a go marker this
+    // test never creates before the assertions. Stage 2 fails to spawn
+    // while stage 1 is parked at the barrier, so no payload byte can be
+    // written before the failure — regardless of spawn/write ordering.
+    // (The libtest banner may or may not have been emitted before the
+    // stage-1 kill lands, so the only bytes allowed after the seed are a
+    // possibly-empty prefix of it.)
+    let fixture_exe = dir.path(&format!("append-fixture{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(std::env::current_exe().expect("current exe"), &fixture_exe)
+        .expect("copy fixture binary");
     let result = Runner::new()
+        .env_clear()
+        .env("PATH", dir.0.to_str().unwrap())
+        .env("APPEND_FIXTURE_PREFIX", "out")
+        .env("APPEND_FIXTURE_COUNT", "1")
+        .env(
+            "APPEND_FIXTURE_READY",
+            dir.path("ready.marker").to_str().unwrap(),
+        )
+        .env("APPEND_FIXTURE_GO", dir.path("go.marker").to_str().unwrap())
         .current_dir(&dir.0)
-        .output("echo out-payload >> out.log | vrun-append-missing-child-xyz");
+        .output(
+            "append-fixture --ignored --exact append_fixture --nocapture >> out.log \
+             | vrun-append-missing-child-xyz",
+        );
     assert!(
         matches!(result, Err(Error::Exec(ExecError::Spawn { .. }))),
         "expected spawn error, got {result:?}"
     );
-    let settled = read_normalized(&dir, "out.log");
-    assert_eq!(settled, "seed\nout-payload\n");
+    let settled = fs::read_to_string(dir.path("out.log")).unwrap();
+    assert!(
+        settled.starts_with("seed\n"),
+        "seed must be preserved verbatim, got {settled:?}"
+    );
+    let remainder = &settled["seed\n".len()..];
+    assert!(
+        HARNESS_BANNER.starts_with(remainder),
+        "only a possible banner prefix may follow the seed, got {settled:?}"
+    );
+    assert!(
+        !settled.contains("out-000000"),
+        "barrier payload must never be written, got {settled:?}"
+    );
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
-        read_normalized(&dir, "out.log"),
+        fs::read_to_string(dir.path("out.log")).unwrap(),
         settled,
-        "appended bytes landed after the failed pipeline returned"
+        "bytes landed after the failed pipeline returned"
     );
+
+    // Cleanup: release any surviving fixture so it can exit; scratch
+    // removal above already captured every assertion that matters.
+    let _ = fs::write(dir.path("go.marker"), b"go");
+    std::thread::sleep(Duration::from_millis(150));
 }
 
 #[test]
