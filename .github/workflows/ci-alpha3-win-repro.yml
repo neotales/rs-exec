@@ -1,0 +1,84 @@
+name: ci-alpha3-win-repro
+
+# Diagnostic only — do not merge. Created from b0e6cff
+# (fix-alpha3-windows-append) to reproduce the Windows append-redirect
+# behaviour on real GitHub Windows runners, including ARM64, with the
+# actual Git for Windows MSYS echo. Test-only: no release, publish,
+# deploy, or secret-using steps.
+
+on:
+  push:
+    branches:
+      - ci-alpha3-win-repro
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-alpha3-win-repro-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  win-repro:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # v1
+        with:
+          toolchain: 1.100.0
+
+      # The append tests must exercise the real MSYS2/C-runtime echo from
+      # Git for Windows (the binary that rejects an append-only handle),
+      # not a cmd/PowerShell builtin or a lookalike echo. Fail loudly if
+      # it is absent instead of letting the lane pass vacuously.
+      - name: Pin actual Git for Windows MSYS echo on PATH
+        shell: pwsh
+        run: |
+          $candidates = @()
+          if ($env:ProgramFiles) {
+            $candidates += Join-Path $env:ProgramFiles "Git\usr\bin\echo.exe"
+          }
+          $pfx86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+          if ($pfx86) {
+            $candidates += Join-Path $pfx86 "Git\usr\bin\echo.exe"
+          }
+          if ($env:LOCALAPPDATA) {
+            $candidates += Join-Path $env:LOCALAPPDATA "Programs\Git\usr\bin\echo.exe"
+          }
+          $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+          if ($gitCmd) {
+            $gitRoot = Split-Path (Split-Path $gitCmd.Source -Parent) -Parent
+            $candidates += Join-Path $gitRoot "usr\bin\echo.exe"
+          }
+          $echo = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $echo) {
+            throw "Git for Windows usr/bin/echo.exe not found; candidates: $($candidates -join '; ')"
+          }
+          Write-Host "Git for Windows echo: $echo"
+          & $echo "msys-echo-ok"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Git for Windows echo failed with exit $LASTEXITCODE"
+          }
+          $echoDir = Split-Path $echo -Parent
+          $echoDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$echoDir;$env:PATH"
+          Write-Host "where echo:"
+          where.exe echo
+
+      - name: append_redirects (locked, native)
+        run: cargo test --locked -p neotales-exec-script --test append_redirects
+
+      - name: sinks and spawn_conversion (locked, native)
+        run: cargo test --locked -p neotales-exec --test sinks --test spawn_conversion
