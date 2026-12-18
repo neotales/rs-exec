@@ -1,4 +1,7 @@
-//! The logging hook that fires once per process, immediately before it starts.
+//! The logging hook that fires once per execution, immediately before the
+//! process starts — or, for `try_into_std_for_spawn` conversions, once per
+//! successful conversion, which is the log event rather than the eventual
+//! std spawn.
 
 use std::ffi::OsString;
 use std::path::PathBuf;

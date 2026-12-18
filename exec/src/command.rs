@@ -113,6 +113,41 @@ pub struct Command {
     raw_arg_indices: Vec<usize>,
 }
 
+/// A [`Command`] converted for direct spawning through
+/// `std::process::Command`, produced by
+/// [`Command::try_into_std_for_spawn`].
+///
+/// The std command carries the exact program, arguments (including any
+/// Windows raw-argument markers), environment, working directory, and
+/// configured stdio of the consumed `Command`. Nothing about this crate's
+/// timeout, process-tree isolation, capture limits, or global defaults
+/// transfers to it — conversions that would silently lose an effective
+/// policy are rejected instead (see
+/// [`UnsupportedConversion`](crate::UnsupportedConversion)).
+/// [`temporary_file`](Command::temp_file) metadata is returned alongside
+/// the command as caller-owned data; conversion never deletes it, and the
+/// caller may explicitly discard it.
+#[derive(Debug)]
+pub struct PreparedSpawn {
+    /// The standard command, ready to hand to a spawner such as
+    /// `process_wrap`. Logging hooks already fired for this conversion;
+    /// modifying the command afterwards is not logged, and each spawn of
+    /// it is not intercepted.
+    pub command: std::process::Command,
+    /// Caller-owned temporary-file metadata copied from
+    /// [`Command::with_temp_file`], if any. Never deleted by conversion.
+    pub temporary_file: Option<PathBuf>,
+}
+
+impl PreparedSpawn {
+    /// Splits the result into the std command and its temporary-file
+    /// metadata.
+    #[must_use]
+    pub fn into_parts(self) -> (std::process::Command, Option<PathBuf>) {
+        (self.command, self.temporary_file)
+    }
+}
+
 impl std::fmt::Debug for Command {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -493,6 +528,112 @@ impl Command {
     pub fn with_temp_file(mut self, path: PathBuf) -> Self {
         self.temporary_file = Some(path);
         self
+    }
+
+    /// Converts this command into a [`PreparedSpawn`] for direct spawning
+    /// through `std::process::Command` (for example by `process_wrap`
+    /// under a job object or process group this crate does not own).
+    ///
+    /// Conversion validates first, then fires logging hooks exactly once,
+    /// then builds the std command with the exact program, argument order
+    /// (including Windows raw-argument markers), environment clear/set/
+    /// removal semantics, working directory, and configured stdio. Unset
+    /// stdio keeps std defaults. No process starts during conversion.
+    ///
+    /// The conversion — not the eventual std spawn — is the hook event:
+    /// instance hooks run in registration order, then global hooks in
+    /// registration order, with the usual snapshot semantics (and no
+    /// firing at all when logging is disabled). Hooks therefore fire once
+    /// per successful conversion even if the returned command is dropped,
+    /// modified, fails to spawn, or is spawned repeatedly; later std
+    /// spawns cannot be intercepted. Call this immediately before handing
+    /// the std command to its spawner, avoid changing the logged
+    /// program/args/cwd afterwards, and spawn it once. A hook panic
+    /// propagates and the conversion does not complete.
+    ///
+    /// A std command enforces none of this crate's supervision, so
+    /// incompatible effective configuration is rejected before any hook
+    /// fires, with [`Error::UnsupportedConversion`]: an active stdout or
+    /// stderr sink (a sink replaced via last-setter-wins is not active),
+    /// an effective timeout, an effective output limit (an abort policy
+    /// with no effective limit is inert and never rejects), or effective
+    /// process-tree isolation. "Effective" resolves explicit overrides
+    /// over global defaults, honoring [`Command::ignore_defaults`]: an
+    /// embedder that wants the historical raw-spawn behavior — global
+    /// defaults ignored, as [`Command::spawn`] has always behaved — calls
+    /// `ignore_defaults()` itself before conversion; this conversion
+    /// never silently discards a policy the caller actually set.
+    ///
+    /// On error the command is consumed and dropped (its stdio handles
+    /// close, any sink writer drops unwritten); ownership is not returned
+    /// and the conversion cannot be retried. On success this command's
+    /// instance loggers are detached with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsupportedConversion`] naming the exact
+    /// incompatible sink or effective policy. No hook fires on rejection.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use neotales_exec::Command;
+    ///
+    /// let prepared = Command::new("echo")
+    ///     .arg("hello")
+    ///     .try_into_std_for_spawn()
+    ///     .expect("plain command converts");
+    /// assert_eq!(prepared.command.get_program(), "echo");
+    /// assert_eq!(prepared.temporary_file, None);
+    /// ```
+    pub fn try_into_std_for_spawn(mut self) -> Result<PreparedSpawn, Error> {
+        self.validate_spawn_conversion()?;
+        self.fire_hooks();
+        let temporary_file = self.temporary_file.take();
+        let command = self.build_process_command_with_stdio();
+        Ok(PreparedSpawn {
+            command,
+            temporary_file,
+        })
+    }
+
+    /// Rejects state a std command cannot represent, in documented order:
+    /// stdout sink, stderr sink, effective timeout, effective output
+    /// limit, effective isolation.
+    fn validate_spawn_conversion(&self) -> Result<(), Error> {
+        let reject = |reason: crate::error::UnsupportedConversion| {
+            Err(Error::UnsupportedConversion {
+                program: self.program.clone(),
+                reason,
+            })
+        };
+        if self.stdout_sink.is_some() {
+            return reject(crate::error::UnsupportedConversion::StdoutSink);
+        }
+        if self.stderr_sink.is_some() {
+            return reject(crate::error::UnsupportedConversion::StderrSink);
+        }
+        let base = if self.ignore_defaults {
+            CommandDefaults::default()
+        } else {
+            crate::defaults()
+        };
+        if let Some(timeout) = self.timeout.resolve(base.get_timeout()) {
+            return reject(crate::error::UnsupportedConversion::Timeout(timeout));
+        }
+        if let Some(limit) = self.max_output_bytes.resolve(base.get_max_output_bytes()) {
+            let policy = self
+                .output_limit_policy
+                .unwrap_or_else(|| base.get_output_limit_policy());
+            return reject(crate::error::UnsupportedConversion::OutputLimit { limit, policy });
+        }
+        if self
+            .isolate_process_tree
+            .unwrap_or_else(|| base.get_isolate_process_tree())
+        {
+            return reject(crate::error::UnsupportedConversion::Isolation);
+        }
+        Ok(())
     }
 
     /// Executes the command as a child process, returning a handle to it.

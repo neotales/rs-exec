@@ -5,6 +5,59 @@ use std::fmt;
 use std::io;
 use std::time::Duration;
 
+use crate::defaults::OutputLimitPolicy;
+
+/// Why conversion to a raw standard command was rejected.
+///
+/// Carried by [`Error::UnsupportedConversion`]. Each variant names one
+/// incompatible piece of effective configuration, so callers can match on
+/// the exact reason instead of parsing display text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnsupportedConversion {
+    /// An stdout sink is configured; sinks need supervised execution.
+    StdoutSink,
+    /// A stderr sink is configured; sinks need supervised execution.
+    StderrSink,
+    /// An effective timeout is configured; a std command cannot enforce it.
+    Timeout(Duration),
+    /// An effective output limit is configured; a std command neither
+    /// captures nor bounds output. An abort policy with no effective limit
+    /// is inert and never reaches this variant.
+    OutputLimit {
+        /// The effective per-stream byte limit.
+        limit: usize,
+        /// The effective overflow policy.
+        policy: OutputLimitPolicy,
+    },
+    /// Effective process-tree isolation is configured; conversion does not
+    /// isolate the eventual std process.
+    Isolation,
+}
+
+impl fmt::Display for UnsupportedConversion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StdoutSink => formatter.write_str("stdout sink requires supervised exec/output"),
+            Self::StderrSink => formatter.write_str("stderr sink requires supervised exec/output"),
+            Self::Timeout(duration) => {
+                write!(
+                    formatter,
+                    "timeout {duration:?} is not enforced by a std command"
+                )
+            }
+            Self::OutputLimit { limit, policy } => {
+                write!(
+                    formatter,
+                    "output limit {limit} bytes ({policy:?}) is not enforced by a std command"
+                )
+            }
+            Self::Isolation => {
+                formatter.write_str("process-tree isolation is not provided by a std command")
+            }
+        }
+    }
+}
+
 /// Which standard stream exceeded a configured output limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputStream {
@@ -98,6 +151,14 @@ pub enum Error {
         /// What the sink reported, or why sinks are unsupported here.
         source: io::Error,
     },
+    /// Conversion to a raw standard command was rejected before any hook
+    /// fired or process started.
+    UnsupportedConversion {
+        /// The program whose conversion was rejected.
+        program: std::ffi::OsString,
+        /// The exact incompatible configuration.
+        reason: UnsupportedConversion,
+    },
 }
 
 impl fmt::Display for Error {
@@ -161,6 +222,9 @@ impl fmt::Display for Error {
                     "{} {stream} sink failed: {source}",
                     display(program)
                 )
+            }
+            Self::UnsupportedConversion { program, reason } => {
+                write!(formatter, "{}: {reason}", display(program))
             }
         }
     }
