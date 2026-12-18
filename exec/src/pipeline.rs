@@ -1,10 +1,10 @@
 //! Pipelines: several processes with each stage's stdout wired to the next stage's stdin.
 
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,6 +20,13 @@ use crate::error::{Error, OutputStream};
 use crate::output::{Output, Stage};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Maximum sink streams one execution may configure across all stages.
+///
+/// This is a per-execution budget, not a process-wide one: it bounds the
+/// supervised sink workers a single [`Pipeline`] (or single [`Command`])
+/// starts. Exceeding it fails before any process is spawned.
+pub const MAX_SINK_STREAMS: usize = 64;
 
 pub(crate) enum ManagedChild {
     Plain(Child),
@@ -406,7 +413,6 @@ enum Mode {
 struct CapturedStream {
     bytes: Vec<u8>,
     truncated: bool,
-    overflowed: bool,
 }
 
 struct ReaderCountGuard(Arc<AtomicUsize>);
@@ -417,11 +423,95 @@ impl Drop for ReaderCountGuard {
     }
 }
 
+/// The first initiating failure observed during one execution.
+///
+/// Sink readers and aborting capture readers record here the moment they
+/// fail, so the monitor can kill and reap promptly instead of discovering
+/// the failure at join time. Only the first recorded error is kept:
+/// failures that surface during cleanup are subordinate to it. Concurrent
+/// observation order between independent readers is nondeterministic.
+struct FailureSlot {
+    error: Mutex<Option<Error>>,
+    flag: AtomicBool,
+}
+
+impl FailureSlot {
+    fn new() -> Self {
+        Self {
+            error: Mutex::new(None),
+            flag: AtomicBool::new(false),
+        }
+    }
+
+    /// Records `error` if none was recorded yet; returns whether it won.
+    fn record(&self, error: Error) -> bool {
+        let mut slot = self.error.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(error);
+        self.flag.store(true, Ordering::Release);
+        true
+    }
+
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn take(&self) -> Option<Error> {
+        self.error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// One stage stream reader: either capture into memory (existing path) or
+/// stream into a caller-owned sink writer under the same supervision.
+enum StreamReader {
+    Capture(JoinHandle<CapturedStream>),
+    Sink(JoinHandle<()>),
+}
+
 struct SpawnedPipeline {
     children: Vec<ManagedChild>,
-    stderr_readers: Vec<Option<JoinHandle<CapturedStream>>>,
-    stdout_reader: Option<JoinHandle<CapturedStream>>,
+    stderr_readers: Vec<Option<StreamReader>>,
+    stdout_readers: Vec<Option<StreamReader>>,
     active_readers: Arc<AtomicUsize>,
+}
+
+/// Attribution and capture policy for one stage stream reader.
+#[derive(Clone)]
+struct ReaderSpec {
+    program: std::ffi::OsString,
+    stream: OutputStream,
+    stage: usize,
+    limit: Option<usize>,
+    policy: OutputLimitPolicy,
+}
+
+impl ReaderSpec {
+    fn for_stream(
+        stage_command: &Command,
+        stream: OutputStream,
+        stage: usize,
+        config: EffectiveConfig,
+    ) -> Self {
+        Self {
+            program: stage_command.get_program().to_os_string(),
+            stream,
+            stage,
+            limit: config.max_output_bytes,
+            policy: config.output_limit_policy,
+        }
+    }
+}
+
+/// Which of a stage's streams carry sinks, for stdio configuration.
+#[derive(Clone, Copy)]
+struct SinkPresence {
+    stdout: bool,
+    stderr: bool,
 }
 
 fn spawn_stages(
@@ -429,26 +519,37 @@ fn spawn_stages(
     mode: Mode,
     config: EffectiveConfig,
     isolate: bool,
-    abort: Option<&Arc<AtomicBool>>,
+    failure: &Arc<FailureSlot>,
 ) -> Result<SpawnedPipeline, Error> {
     let last_index = stages.len().saturating_sub(1);
     let active_readers = Arc::new(AtomicUsize::new(0));
     let mut children: Vec<ManagedChild> = Vec::with_capacity(stages.len());
-    let mut stderr_readers: Vec<Option<JoinHandle<CapturedStream>>> =
-        Vec::with_capacity(stages.len());
-    let mut stdout_reader: Option<JoinHandle<CapturedStream>> = None;
+    let mut stderr_readers: Vec<Option<StreamReader>> = Vec::with_capacity(stages.len());
+    let mut stdout_readers: Vec<Option<StreamReader>> = Vec::with_capacity(stages.len());
     let mut stdin_of_next: Option<ChildStdout> = None;
 
     for (index, stage) in stages.iter_mut().enumerate() {
         stage.fire_hooks();
         let is_first = index == 0;
         let is_last = index == last_index;
-        let command = configure_stage_command(stage, stdin_of_next.take(), is_first, is_last, mode);
+        let stdout_sink = stage.take_stdout_sink();
+        let stderr_sink = stage.take_stderr_sink();
+        let command = configure_stage_command(
+            stage,
+            stdin_of_next.take(),
+            is_first,
+            is_last,
+            mode,
+            SinkPresence {
+                stdout: stdout_sink.is_some(),
+                stderr: stderr_sink.is_some(),
+            },
+        );
 
         let mut child = match ManagedChild::spawn(command, isolate) {
             Ok(child) => child,
             Err(source) => {
-                stop(&mut children, &mut stderr_readers, &mut stdout_reader);
+                stop(&mut children, &mut stderr_readers, &mut stdout_readers);
                 return Err(Error::Spawn {
                     program: stage.get_program().to_os_string(),
                     source,
@@ -460,39 +561,21 @@ fn spawn_stages(
         let child_stdout = child.stdout_take();
         children.push(child);
 
+        // A sink whose stream was not piped (forced inherit/null modes)
+        // is dropped here, unwritten, as documented on the sink setters.
         let stderr_handle = match child_stderr {
-            Some(stderr) => match spawn_reader(
-                stderr,
-                config.max_output_bytes,
-                config.output_limit_policy,
-                abort.cloned(),
-                &active_readers,
-            ) {
-                Ok(handle) => Some(handle),
-                Err(source) => {
-                    stop(&mut children, &mut stderr_readers, &mut stdout_reader);
-                    return Err(Error::Spawn {
-                        program: stage.get_program().to_os_string(),
-                        source,
-                    });
-                }
-            },
-            None => None,
-        };
-        stderr_readers.push(stderr_handle);
-
-        if is_last {
-            if let Some(stdout) = child_stdout {
-                match spawn_reader(
-                    stdout,
-                    config.max_output_bytes,
-                    config.output_limit_policy,
-                    abort.cloned(),
+            Some(stderr) => {
+                let spec = ReaderSpec::for_stream(stage, OutputStream::Stderr, index, config);
+                match spawn_one_reader(
+                    stderr,
+                    stderr_sink,
+                    spec,
+                    Arc::clone(failure),
                     &active_readers,
                 ) {
-                    Ok(handle) => stdout_reader = Some(handle),
+                    Ok(handle) => Some(handle),
                     Err(source) => {
-                        stop(&mut children, &mut stderr_readers, &mut stdout_reader);
+                        stop(&mut children, &mut stderr_readers, &mut stdout_readers);
                         return Err(Error::Spawn {
                             program: stage.get_program().to_os_string(),
                             source,
@@ -500,15 +583,45 @@ fn spawn_stages(
                     }
                 }
             }
-        } else {
+            None => None,
+        };
+        stderr_readers.push(stderr_handle);
+
+        let stdout_handle = if !is_last && stdout_sink.is_none() {
+            // Ordinary middle stage: hand the pipe to the next stage.
             stdin_of_next = child_stdout;
-        }
+            None
+        } else {
+            match child_stdout {
+                Some(stdout) => {
+                    let spec = ReaderSpec::for_stream(stage, OutputStream::Stdout, index, config);
+                    match spawn_one_reader(
+                        stdout,
+                        stdout_sink,
+                        spec,
+                        Arc::clone(failure),
+                        &active_readers,
+                    ) {
+                        Ok(handle) => Some(handle),
+                        Err(source) => {
+                            stop(&mut children, &mut stderr_readers, &mut stdout_readers);
+                            return Err(Error::Spawn {
+                                program: stage.get_program().to_os_string(),
+                                source,
+                            });
+                        }
+                    }
+                }
+                None => None,
+            }
+        };
+        stdout_readers.push(stdout_handle);
     }
 
     Ok(SpawnedPipeline {
         children,
         stderr_readers,
-        stdout_reader,
+        stdout_readers,
         active_readers,
     })
 }
@@ -521,41 +634,54 @@ fn execute(
     let config = raw_config.resolve();
     let started_at = SystemTime::now();
     let last_index = stages.len().saturating_sub(1);
+
+    let sink_total = validate_sink_budget(&stages)?;
+
     let abort_on_limit =
         config.max_output_bytes.is_some() && config.output_limit_policy == OutputLimitPolicy::Abort;
-    let isolate = config.isolate_process_tree || config.timeout.is_some() || abort_on_limit;
-    let abort = abort_on_limit.then(|| Arc::new(AtomicBool::new(false)));
+    let has_sinks = sink_total > 0;
+    // Sink failures must be able to terminate the tree even when no
+    // timeout or output-limit abort is configured, so sinks imply both
+    // monitored waiting and process-tree isolation.
+    let isolate =
+        config.isolate_process_tree || config.timeout.is_some() || abort_on_limit || has_sinks;
+    let monitored = abort_on_limit || has_sinks || config.timeout.is_some();
+    let failure = Arc::new(FailureSlot::new());
 
-    let mut spawned = spawn_stages(&mut stages, mode, config, isolate, abort.as_ref())?;
+    let mut spawned = spawn_stages(&mut stages, mode, config, isolate, &failure)?;
 
     let wait_outcome = wait_all(
         &mut spawned.children,
         &stages,
-        abort.as_deref(),
+        &failure,
+        monitored,
         config.timeout,
         &spawned.active_readers,
     );
-    let mut stage_stderr: Vec<CapturedStream> = spawned
-        .stderr_readers
-        .into_iter()
-        .map(|reader| reader.map_or_default(finish))
-        .collect();
-    let mut last_stdout = spawned.stdout_reader.map_or_default(finish);
+    // Every reader is joined before any return below: no worker outlives
+    // the execution and nothing writes after it returns. This join is
+    // where the documented no-hard-bound cases (blocked sink write,
+    // escaped pipe holder) can extend the return past a deadline.
+    let (mut stage_stderr, mut last_stdout) = join_readers(spawned, &failure, &stages, last_index);
 
     let statuses = match wait_outcome {
-        WaitOutcome::Finished(statuses) => statuses,
-        WaitOutcome::Aborted => {
-            return Err(output_too_large_error(
-                &stages,
-                &stage_stderr,
-                &last_stdout,
-                config.max_output_bytes.unwrap_or(0),
-            ));
+        WaitOutcome::Finished(statuses) => {
+            // A failure recorded before or at EOF (including a sink flush
+            // error discovered only as the reader finished) wins over the
+            // children's statuses — sink errors surface even after a
+            // normal or nonzero exit.
+            if let Some(error) = failure.take() {
+                return Err(error);
+            }
+            statuses
         }
         WaitOutcome::TimedOut {
             stage_index,
             duration,
         } => {
+            // The deadline was the initiating failure the monitor
+            // observed; sink errors recorded during cleanup joins are
+            // subordinate to it.
             return Err(Error::TimedOut {
                 program: stages[stage_index].get_program().to_os_string(),
                 duration,
@@ -563,17 +689,6 @@ fn execute(
         }
         WaitOutcome::Failed(error) => return Err(error),
     };
-
-    if abort_on_limit
-        && (last_stdout.overflowed || stage_stderr.iter().any(|stream| stream.overflowed))
-    {
-        return Err(output_too_large_error(
-            &stages,
-            &stage_stderr,
-            &last_stdout,
-            config.max_output_bytes.unwrap_or(0),
-        ));
-    }
 
     if let Some(last_status) = statuses.get(last_index)
         && last_status.code().is_none()
@@ -602,36 +717,69 @@ fn execute(
     })
 }
 
-fn output_too_large_error(
-    stages: &[Command],
-    stage_stderr: &[CapturedStream],
-    last_stdout: &CapturedStream,
-    limit: usize,
-) -> Error {
-    let last_index = stages.len().saturating_sub(1);
-    if last_stdout.overflowed {
-        return Error::OutputTooLarge {
-            program: stages[last_index].get_program().to_os_string(),
-            stream: OutputStream::Stdout,
-            limit,
-        };
+/// Validates the per-execution sink budget before anything spawns: no
+/// process, no hook, and no reader thread starts for an over-budget
+/// execution. Returns the total number of configured sink streams.
+fn validate_sink_budget(stages: &[Command]) -> Result<usize, Error> {
+    let total: usize = stages.iter().map(Command::sink_count).sum();
+    if total <= MAX_SINK_STREAMS {
+        return Ok(total);
     }
-    if let Some((index, _)) = stage_stderr
+    let (stage_index, stream) = stages
         .iter()
         .enumerate()
-        .find(|(_, stream)| stream.overflowed)
-    {
-        return Error::OutputTooLarge {
-            program: stages[index].get_program().to_os_string(),
-            stream: OutputStream::Stderr,
-            limit,
-        };
+        .find_map(|(index, stage)| stage.first_sink_stream().map(|stream| (index, stream)))
+        .expect("budget exceeded implies at least one sink");
+    Err(Error::Sink {
+        stage: stage_index,
+        program: stages[stage_index].get_program().to_os_string(),
+        stream,
+        source: io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("too many sink streams: limit {MAX_SINK_STREAMS} per execution"),
+        ),
+    })
+}
+
+/// Joins every spawned reader, returning captured stderr per stage and
+/// the last stage's captured stdout (sink streams capture nothing).
+fn join_readers(
+    spawned: SpawnedPipeline,
+    failure: &FailureSlot,
+    stages: &[Command],
+    last_index: usize,
+) -> (Vec<CapturedStream>, CapturedStream) {
+    let SpawnedPipeline {
+        stderr_readers,
+        mut stdout_readers,
+        ..
+    } = spawned;
+    let mut stage_stderr: Vec<CapturedStream> = Vec::with_capacity(stderr_readers.len());
+    for (index, reader) in stderr_readers.into_iter().enumerate() {
+        stage_stderr.push(match reader {
+            Some(StreamReader::Capture(handle)) => finish(handle),
+            Some(StreamReader::Sink(handle)) => {
+                finish_sink(handle, failure, index, OutputStream::Stderr, &stages[index]);
+                CapturedStream::default()
+            }
+            None => CapturedStream::default(),
+        });
     }
-    Error::OutputTooLarge {
-        program: stages[last_index].get_program().to_os_string(),
-        stream: OutputStream::Stdout,
-        limit,
-    }
+    let last_stdout = match stdout_readers.pop().flatten() {
+        Some(StreamReader::Capture(handle)) => finish(handle),
+        Some(StreamReader::Sink(handle)) => {
+            finish_sink(
+                handle,
+                failure,
+                last_index,
+                OutputStream::Stdout,
+                &stages[last_index],
+            );
+            CapturedStream::default()
+        }
+        None => CapturedStream::default(),
+    };
+    (stage_stderr, last_stdout)
 }
 
 fn build_stage_outputs(
@@ -675,6 +823,7 @@ fn configure_stage_command(
     is_first: bool,
     is_last: bool,
     mode: Mode,
+    sinks: SinkPresence,
 ) -> ProcessCommand {
     let mut command = stage.process_command();
     match mode {
@@ -717,7 +866,11 @@ fn configure_stage_command(
             }
         }
         Mode::Exec => {
-            if let Some(cfg) = stage.take_stdout() {
+            if sinks.stdout {
+                // The sink reader owns this pipe; any explicit stdio
+                // config was already cleared by the last-setter-wins rule.
+                command.stdout(Stdio::piped());
+            } else if let Some(cfg) = stage.take_stdout() {
                 command.stdout(cfg);
             } else if !is_last {
                 command.stdout(Stdio::piped());
@@ -738,7 +891,9 @@ fn configure_stage_command(
             }
         }
         Mode::Exec => {
-            if let Some(cfg) = stage.take_stderr() {
+            if sinks.stderr {
+                command.stderr(Stdio::piped());
+            } else if let Some(cfg) = stage.take_stderr() {
                 command.stderr(cfg);
             }
         }
@@ -749,7 +904,6 @@ fn configure_stage_command(
 
 enum WaitOutcome {
     Finished(Vec<ExitStatus>),
-    Aborted,
     TimedOut {
         stage_index: usize,
         duration: Duration,
@@ -760,14 +914,15 @@ enum WaitOutcome {
 fn wait_all(
     children: &mut [ManagedChild],
     stages: &[Command],
-    abort: Option<&AtomicBool>,
+    failure: &FailureSlot,
+    monitored: bool,
     timeout: Option<Duration>,
     active_readers: &AtomicUsize,
 ) -> WaitOutcome {
-    if abort.is_none() && timeout.is_none() {
+    if !monitored {
         return wait_plain(children, stages);
     }
-    wait_monitored(children, stages, abort, timeout, active_readers)
+    wait_monitored(children, stages, failure, timeout, active_readers)
 }
 
 fn wait_plain(children: &mut [ManagedChild], stages: &[Command]) -> WaitOutcome {
@@ -796,7 +951,7 @@ fn wait_plain(children: &mut [ManagedChild], stages: &[Command]) -> WaitOutcome 
 fn wait_monitored(
     children: &mut [ManagedChild],
     stages: &[Command],
-    abort: Option<&AtomicBool>,
+    failure: &FailureSlot,
     timeout: Option<Duration>,
     active_readers: &AtomicUsize,
 ) -> WaitOutcome {
@@ -804,9 +959,18 @@ fn wait_monitored(
     let mut statuses: Vec<Option<ExitStatus>> = vec![None; children.len()];
 
     loop {
-        if abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        // The slot is checked before the deadline each iteration: that is
+        // the arbitration point. A failure recorded before this check
+        // wins; the deadline wins over anything recorded during the
+        // cleanup it triggers. Concurrent observation order between
+        // independent readers remains nondeterministic.
+        if failure.is_set() {
             kill_all_and_reap(children, &mut statuses);
-            return WaitOutcome::Aborted;
+            return WaitOutcome::Failed(
+                failure
+                    .take()
+                    .expect("failure flag set implies a recorded error"),
+            );
         }
 
         if let Some((duration, limit_at)) = timeout.zip(deadline)
@@ -832,19 +996,28 @@ fn wait_monitored(
                 Ok(Some(status)) => statuses[index] = Some(status),
                 Ok(None) => any_running = true,
                 Err(source) => {
-                    kill_all_and_reap(children, &mut statuses);
-                    return WaitOutcome::Failed(Error::Wait {
+                    // Recorded through the slot so an earlier sink or
+                    // limit failure, if one raced us, stays the winner.
+                    failure.record(Error::Wait {
                         program: stage.get_program().to_os_string(),
                         source,
                     });
+                    kill_all_and_reap(children, &mut statuses);
+                    return WaitOutcome::Failed(
+                        failure.take().expect("wait failure recorded above"),
+                    );
                 }
             }
         }
 
         let readers_finished = active_readers.load(Ordering::Acquire) == 0;
-        if abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        if failure.is_set() {
             kill_all_and_reap(children, &mut statuses);
-            return WaitOutcome::Aborted;
+            return WaitOutcome::Failed(
+                failure
+                    .take()
+                    .expect("failure flag set implies a recorded error"),
+            );
         }
 
         if !any_running && readers_finished {
@@ -885,10 +1058,16 @@ fn exit_code(status: ExitStatus) -> i32 {
     0
 }
 
+/// Kills and reaps already-started children and joins every reader.
+///
+/// Used when a later stage fails to spawn: the spawn error wins by
+/// contract, so reader outcomes (including sink failures recorded while
+/// stopping) are discarded — but the joins still happen, so no worker
+/// outlives the error return and nothing writes afterward.
 fn stop(
     children: &mut [ManagedChild],
-    stderr_readers: &mut Vec<Option<JoinHandle<CapturedStream>>>,
-    stdout_reader: &mut Option<JoinHandle<CapturedStream>>,
+    stderr_readers: &mut Vec<Option<StreamReader>>,
+    stdout_readers: &mut Vec<Option<StreamReader>>,
 ) {
     for child in children.iter_mut() {
         let _ = child.kill();
@@ -897,20 +1076,53 @@ fn stop(
         let _ = child.wait();
     }
     for reader in stderr_readers.drain(..).flatten() {
-        let _ = reader.join();
+        join_stream_reader(reader);
     }
-    if let Some(reader) = stdout_reader.take() {
-        let _ = reader.join();
+    for reader in stdout_readers.drain(..).flatten() {
+        join_stream_reader(reader);
+    }
+}
+
+fn join_stream_reader(reader: StreamReader) {
+    match reader {
+        StreamReader::Capture(handle) => {
+            let _ = handle.join();
+        }
+        StreamReader::Sink(handle) => {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Starts the supervised reader for one piped stream: into the stage's
+/// sink writer when one is configured, otherwise into captured memory.
+fn spawn_one_reader<R: Read + Send + 'static>(
+    pipe: R,
+    sink: Option<Box<dyn io::Write + Send + Sync>>,
+    spec: ReaderSpec,
+    failure: Arc<FailureSlot>,
+    active_readers: &Arc<AtomicUsize>,
+) -> io::Result<StreamReader> {
+    if let Some(sink) = sink {
+        spawn_sink_reader(pipe, sink, spec, failure, active_readers).map(StreamReader::Sink)
+    } else {
+        spawn_reader(pipe, spec, failure, active_readers).map(StreamReader::Capture)
     }
 }
 
 fn spawn_reader<R: Read + Send + 'static>(
     mut reader: R,
-    limit: Option<usize>,
-    policy: OutputLimitPolicy,
-    abort: Option<Arc<AtomicBool>>,
+    spec: ReaderSpec,
+    failure: Arc<FailureSlot>,
     active_readers: &Arc<AtomicUsize>,
 ) -> io::Result<JoinHandle<CapturedStream>> {
+    let ReaderSpec {
+        program,
+        stream,
+        limit,
+        policy,
+        ..
+    } = spec;
     active_readers.fetch_add(1, Ordering::Relaxed);
     let guard_counter = Arc::clone(active_readers);
     match thread::Builder::new().spawn(move || {
@@ -937,13 +1149,14 @@ fn spawn_reader<R: Read + Send + 'static>(
                         }
                         OutputLimitPolicy::Abort => {
                             if buffer.len().saturating_add(count) > max {
-                                if let Some(flag) = &abort {
-                                    flag.store(true, Ordering::Release);
-                                }
+                                failure.record(Error::OutputTooLarge {
+                                    program: program.clone(),
+                                    stream,
+                                    limit: max,
+                                });
                                 return CapturedStream {
                                     bytes: buffer,
                                     truncated: true,
-                                    overflowed: true,
                                 };
                             }
                             buffer.extend_from_slice(&chunk[..count]);
@@ -955,7 +1168,6 @@ fn spawn_reader<R: Read + Send + 'static>(
         CapturedStream {
             bytes: buffer,
             truncated,
-            overflowed: false,
         }
     }) {
         Ok(handle) => Ok(handle),
@@ -968,4 +1180,84 @@ fn spawn_reader<R: Read + Send + 'static>(
 
 fn finish(reader: JoinHandle<CapturedStream>) -> CapturedStream {
     reader.join().unwrap_or_default()
+}
+
+/// Streams one child's pipe into a caller-owned sink under supervision.
+///
+/// The whole copy loop runs inside `catch_unwind`: a panicking writer is
+/// reported through the failure slot at the moment it panics — the monitor
+/// then kills and reaps the child promptly — instead of being discovered
+/// only when the join happens after a child that may sleep forever. The
+/// thread is always joined by the caller before execution returns.
+fn spawn_sink_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    mut sink: Box<dyn io::Write + Send + Sync>,
+    spec: ReaderSpec,
+    failure: Arc<FailureSlot>,
+    active_readers: &Arc<AtomicUsize>,
+) -> io::Result<JoinHandle<()>> {
+    let ReaderSpec {
+        program,
+        stream,
+        stage,
+        ..
+    } = spec;
+    active_readers.fetch_add(1, Ordering::Relaxed);
+    let guard_counter = Arc::clone(active_readers);
+    match thread::Builder::new().spawn(move || {
+        let _guard = ReaderCountGuard(guard_counter);
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+                let mut chunk = [0_u8; 8192];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(count) => sink.write_all(&chunk[..count])?,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                sink.flush()
+            }));
+        let source = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some(io::Error::other("sink writer panicked")),
+        };
+        if let Some(source) = source {
+            failure.record(Error::Sink {
+                stage,
+                program,
+                stream,
+                source,
+            });
+        }
+    }) {
+        Ok(handle) => Ok(handle),
+        Err(error) => {
+            active_readers.fetch_sub(1, Ordering::Release);
+            Err(error)
+        }
+    }
+}
+
+/// Joins a sink reader, converting a panic that escaped the worker's own
+/// `catch_unwind` (for example in the read side) into a recorded sink
+/// failure. A sink panic must never be flattened into success the way a
+/// panicked capture reader becomes empty output in [`finish`].
+fn finish_sink(
+    handle: JoinHandle<()>,
+    failure: &FailureSlot,
+    stage: usize,
+    stream: OutputStream,
+    stage_command: &Command,
+) {
+    if handle.join().is_err() {
+        failure.record(Error::Sink {
+            stage,
+            program: stage_command.get_program().to_os_string(),
+            stream,
+            source: io::Error::other("sink writer stopped"),
+        });
+    }
 }

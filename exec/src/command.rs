@@ -99,6 +99,8 @@ pub struct Command {
     stdin: Option<Stdio>,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
+    stdout_sink: Option<Box<dyn io::Write + Send + Sync>>,
+    stderr_sink: Option<Box<dyn io::Write + Send + Sync>>,
     max_output_bytes: Override<usize>,
     output_limit_policy: Option<OutputLimitPolicy>,
     isolate_process_tree: Option<bool>,
@@ -123,6 +125,8 @@ impl std::fmt::Debug for Command {
             .field("output_limit_policy", &self.output_limit_policy)
             .field("isolate_process_tree", &self.isolate_process_tree)
             .field("timeout", &self.timeout)
+            .field("has_stdout_sink", &self.stdout_sink.is_some())
+            .field("has_stderr_sink", &self.stderr_sink.is_some())
             .field("ignore_defaults", &self.ignore_defaults)
             .field("logging_disabled", &self.logging_disabled)
             .field("temporary_file", &self.temporary_file)
@@ -144,6 +148,8 @@ impl Command {
             stdin: None,
             stdout: None,
             stderr: None,
+            stdout_sink: None,
+            stderr_sink: None,
             max_output_bytes: Override::Inherit,
             output_limit_policy: None,
             isolate_process_tree: None,
@@ -277,16 +283,76 @@ impl Command {
     }
 
     /// Configures the child process's standard output handle.
+    ///
+    /// Calling this clears any output sink set with [`Command::stdout_sink`]:
+    /// the last of the two setters wins.
     #[must_use]
     pub fn stdout<T: Into<Stdio>>(mut self, cfg: T) -> Self {
         self.stdout = Some(cfg.into());
+        self.stdout_sink = None;
         self
     }
 
     /// Configures the child process's standard error handle.
+    ///
+    /// Calling this clears any stderr sink set with [`Command::stderr_sink`]:
+    /// the last of the two setters wins.
     #[must_use]
     pub fn stderr<T: Into<Stdio>>(mut self, cfg: T) -> Self {
         self.stderr = Some(cfg.into());
+        self.stderr_sink = None;
+        self
+    }
+
+    /// Routes this process's standard output to a supervised sink writer
+    /// instead of inheriting, capturing, or piping it to a sink file handle.
+    ///
+    /// Calling this clears any [`Command::stdout`] configuration: the last
+    /// setter wins. The writer must be [`Sync`](std::marker::Sync) so that
+    /// `Command` itself stays `Sync`.
+    ///
+    /// Honored by [`Command::exec`] and [`Command::output`] (in both, the
+    /// captured bytes for a sink stream are empty). Rejected with
+    /// [`Error::Sink`](crate::Error::Sink) by [`Command::spawn`] and
+    /// [`Command::status`], which return raw handles and cannot supervise
+    /// sink workers. Overridden — the writer is dropped unwritten — by the
+    /// forced inherited/null streams of [`Command::run`] and
+    /// [`Command::quiet`] on the last stage. In a pipeline, a middle
+    /// stage's sink wins over wiring its stdout to the next stage, whose
+    /// stdin then sees EOF.
+    ///
+    /// Supervision contract: the child receives a pipe; a worker owned by
+    /// the execution concurrently copies chunks to the writer with
+    /// `write_all`, flushes it at EOF, and counts as an active reader for
+    /// timeouts — a deadline therefore applies through pipe EOF, including
+    /// when a descendant holds the pipe after the leader exits. Every sink
+    /// worker is joined before the execution returns, so nothing writes
+    /// after return; in exchange, a writer whose `write` blocks
+    /// uninterruptibly, or an escaped descendant outside the killed process
+    /// tree holding the pipe, can delay the return past the deadline: it is
+    /// a cleanup trigger, not a hard return-time bound. A write, read or
+    /// flush failure (including a panicking writer, caught inside the
+    /// worker) terminates the execution promptly and is reported as
+    /// [`Error::Sink`](crate::Error::Sink). Sink bytes are streamed, not
+    /// retained, so [`Command::max_output_bytes`] does not apply to a sink
+    /// stream. At most [`MAX_SINK_STREAMS`](crate::MAX_SINK_STREAMS) sink
+    /// streams may be configured per execution — a per-execution cap, not a
+    /// process-wide one — validated before any process starts.
+    #[must_use]
+    pub fn stdout_sink(mut self, sink: impl io::Write + Send + Sync + 'static) -> Self {
+        self.stdout = None;
+        self.stdout_sink = Some(Box::new(sink));
+        self
+    }
+
+    /// Routes this process's standard error to a supervised sink writer.
+    ///
+    /// The semantics are exactly those of [`Command::stdout_sink`], applied
+    /// to stderr.
+    #[must_use]
+    pub fn stderr_sink(mut self, sink: impl io::Write + Send + Sync + 'static) -> Self {
+        self.stderr = None;
+        self.stderr_sink = Some(Box::new(sink));
         self
     }
 
@@ -436,8 +502,14 @@ impl Command {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Spawn`] when the program cannot start.
+    /// Returns [`Error::Spawn`] when the program cannot start. Returns
+    /// [`Error::Sink`](crate::Error::Sink) with an unsupported-operation
+    /// source, without starting a process, when this command carries an
+    /// output sink: a raw [`Child`] cannot own or supervise sink workers.
     pub fn spawn(mut self) -> Result<Child, Error> {
+        if let Some(error) = self.unsupported_sink_error() {
+            return Err(error);
+        }
         self.fire_hooks();
         let mut command = self.build_process_command_with_stdio();
         command.spawn().map_err(|source| Error::Spawn {
@@ -454,8 +526,14 @@ impl Command {
     /// # Errors
     ///
     /// Returns [`Error::Spawn`] when the program cannot start and [`Error::Wait`] when its status
-    /// cannot be collected.
+    /// cannot be collected. Returns [`Error::Sink`](crate::Error::Sink) with
+    /// an unsupported-operation source, without starting a process, when
+    /// this command carries an output sink; use [`Command::exec`] or
+    /// [`Command::output`] for supervised sinks.
     pub fn status(mut self) -> Result<ExitStatus, Error> {
+        if let Some(error) = self.unsupported_sink_error() {
+            return Err(error);
+        }
         self.fire_hooks();
         let mut command = self.build_process_command_with_stdio();
         let mut child = command.spawn().map_err(|source| Error::Spawn {
@@ -507,7 +585,9 @@ impl Command {
     /// Captures stdout and stderr and inherits nothing.
     ///
     /// Standard input defaults to empty unless configured with [`Command::stdin`], so a program
-    /// that reads it sees end of file immediately.
+    /// that reads it sees end of file immediately. A stream with a sink set
+    /// via [`Command::stdout_sink`] or [`Command::stderr_sink`] is routed to
+    /// that sink instead of being captured (its captured bytes stay empty).
     ///
     /// # Errors
     ///
@@ -540,7 +620,10 @@ impl Command {
     ///
     /// Any prior [`Command::stdout`] or [`Command::stderr`] configuration is overridden to
     /// [`Stdio::inherit()`]. The captured buffers in the returned [`Output`] are empty, because the
-    /// bytes went to the terminal rather than to this crate.
+    /// bytes went to the terminal rather than to this crate. A sink set on
+    /// the last stage is likewise overridden and dropped unwritten; sinks
+    /// on earlier stages are honored. Use [`Command::exec`] to force
+    /// inherited streams without discarding sinks.
     ///
     /// # Errors
     ///
@@ -553,6 +636,9 @@ impl Command {
     }
 
     /// Discards stdin, stdout and stderr, and still reports the exit code.
+    ///
+    /// Any configured output sink is dropped unwritten, like every other
+    /// stream configuration this method discards.
     ///
     /// # Errors
     ///
@@ -675,6 +761,42 @@ impl Command {
 
     pub(crate) fn take_stderr(&mut self) -> Option<Stdio> {
         self.stderr.take()
+    }
+
+    pub(crate) fn take_stdout_sink(&mut self) -> Option<Box<dyn io::Write + Send + Sync>> {
+        self.stdout_sink.take()
+    }
+
+    pub(crate) fn take_stderr_sink(&mut self) -> Option<Box<dyn io::Write + Send + Sync>> {
+        self.stderr_sink.take()
+    }
+
+    /// How many sink streams this command carries (0, 1, or 2).
+    pub(crate) fn sink_count(&self) -> usize {
+        usize::from(self.stdout_sink.is_some()) + usize::from(self.stderr_sink.is_some())
+    }
+
+    /// The first sink stream present, for budget and support errors.
+    pub(crate) fn first_sink_stream(&self) -> Option<crate::error::OutputStream> {
+        if self.stdout_sink.is_some() {
+            Some(crate::error::OutputStream::Stdout)
+        } else if self.stderr_sink.is_some() {
+            Some(crate::error::OutputStream::Stderr)
+        } else {
+            None
+        }
+    }
+
+    fn unsupported_sink_error(&self) -> Option<Error> {
+        self.first_sink_stream().map(|stream| Error::Sink {
+            stage: 0,
+            program: self.program.clone(),
+            stream,
+            source: io::Error::new(
+                io::ErrorKind::Unsupported,
+                "output sinks require exec() or output() supervision",
+            ),
+        })
     }
 
     pub(crate) fn arguments_slice(&self) -> &[OsString] {

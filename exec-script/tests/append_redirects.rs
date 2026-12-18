@@ -95,12 +95,53 @@ fn read_normalized(dir: &Scratch, name: &str) -> String {
         .replace("\r\n", "\n")
 }
 
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    let Ok(output) = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
+/// Whether a real `echo` executable is available. On Windows its absence
+/// is a hard failure: the lane must provide the MSYS2/C-runtime echo that
+/// rejects append-only handles, or the original EBADF stays hidden.
+fn require_echo() -> bool {
+    if which("echo").is_some() {
+        return true;
+    }
+    #[cfg(windows)]
+    panic!("Windows append regression requires a real echo executable on PATH");
+    #[cfg(not(windows))]
+    return false;
+}
+
 /// Child fixture invoked as `"$CHILD" --ignored --exact append_fixture
 /// --nocapture` with payloads driven by `APPEND_FIXTURE_*` variables:
 /// `{PREFIX}-{index:06}\n` lines on stdout/stderr, an optional ready/go
 /// barrier, an optional sleep after flushing, and an exit code.
 #[test]
 #[ignore = "child fixture for append redirection tests"]
+// The leader intentionally drops the grandchild it spawns: no valid
+// `wait` exists from a process that is about to exit.
+#[allow(clippy::zombie_processes)]
 fn append_fixture() {
     use std::io::Write as _;
 
@@ -109,6 +150,17 @@ fn append_fixture() {
     }
     fn count(name: &str) -> usize {
         var(name).parse().unwrap_or(0)
+    }
+
+    // Grandchild role: hold inherited stdout/stderr open while sleeping so
+    // the parent's pipe cannot reach EOF until this process ends.
+    if var("APPEND_FIXTURE_ROLE") == "grandchild" {
+        if let Ok(pid_path) = std::env::var("APPEND_FIXTURE_PID_PATH") {
+            let _ = fs::write(pid_path, std::process::id().to_string());
+        }
+        let sleep_ms: u64 = var("APPEND_FIXTURE_SLEEP_MS").parse().unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(sleep_ms));
+        std::process::exit(0);
     }
 
     if let Ok(ready) = std::env::var("APPEND_FIXTURE_READY") {
@@ -146,6 +198,25 @@ fn append_fixture() {
     stderr.flush().expect("flush fixture stderr");
     drop(stderr);
 
+    // Spawn a grandchild that inherits stdout/stderr and sleeps, so the
+    // leader can exit while the pipes stay open. The Child handle is
+    // dropped (detached): only the supervisor's tree kill can end it.
+    if var("APPEND_FIXTURE_SPAWN_GRANDCHILD") == "1" {
+        let mut grandchild = std::process::Command::new(
+            std::env::current_exe().expect("current exe for grandchild"),
+        );
+        grandchild
+            .args(["--ignored", "--exact", "append_fixture", "--nocapture"])
+            .env_clear()
+            .env("APPEND_FIXTURE_ROLE", "grandchild")
+            .env(
+                "APPEND_FIXTURE_SLEEP_MS",
+                var("APPEND_FIXTURE_GRANDCHILD_SLEEP_MS"),
+            )
+            .env("APPEND_FIXTURE_PID_PATH", var("APPEND_FIXTURE_PID_PATH"));
+        let _ = grandchild.spawn().expect("spawn grandchild fixture");
+    }
+
     let sleep_ms: u64 = var("APPEND_FIXTURE_SLEEP_MS").parse().unwrap_or(0);
     if sleep_ms > 0 {
         std::thread::sleep(Duration::from_millis(sleep_ms));
@@ -157,7 +228,7 @@ fn append_fixture() {
 #[test]
 fn external_echo_append_shapes() {
     let _guard = serial();
-    if which("echo").is_none() {
+    if !require_echo() {
         return;
     }
     let dir = Scratch::new();
@@ -331,7 +402,14 @@ fn append_independent_writers_both_survive() {
 
     // Each writer's child signals readiness (its append sink has been
     // opened by its runner) and only writes after the go marker, so both
-    // sinks are deterministically opened before either payload flows.
+    // sinks are deterministically opened before either payload flows: an
+    // implementation that positions both sinks at the same initial EOF
+    // would let the second payload overwrite the first, shrinking the
+    // file. Payloads go to stderr, which carries no libtest banner, so
+    // the shared file's first writer bytes are the payloads themselves.
+    // Assertions validate uniquely framed records and exact total bytes
+    // without assuming the two writers' blocks stay contiguous or in
+    // any particular order relative to each other.
     let mut handles = Vec::new();
     for name in ["alpha", "beta"] {
         let dir0 = dir.0.clone();
@@ -341,13 +419,13 @@ fn append_independent_writers_both_survive() {
             let runner = Runner::new()
                 .env_clear()
                 .env("CHILD", std::env::current_exe().unwrap().to_str().unwrap())
-                .env("APPEND_FIXTURE_PREFIX", name)
-                .env("APPEND_FIXTURE_COUNT", "3")
+                .env("APPEND_FIXTURE_STDERR_PREFIX", name)
+                .env("APPEND_FIXTURE_STDERR_COUNT", "3")
                 .env("APPEND_FIXTURE_READY", ready.to_str().unwrap())
                 .env("APPEND_FIXTURE_GO", go.to_str().unwrap())
                 .current_dir(&dir0);
             runner
-                .output(r#""$CHILD" --ignored --exact append_fixture --nocapture >> shared.log"#)
+                .output(r#""$CHILD" --ignored --exact append_fixture --nocapture 2>> shared.log"#)
                 .expect("writer run")
         }));
     }
@@ -374,17 +452,28 @@ fn append_independent_writers_both_survive() {
     let payload_alpha = expected_payload("alpha", 3);
     let payload_beta = expected_payload("beta", 3);
     assert!(on_disk.starts_with("seed\n"), "seed lost: {on_disk:?}");
-    assert!(
-        on_disk.contains(&payload_alpha),
-        "alpha payload missing or interleaved: {on_disk:?}"
-    );
-    assert!(
-        on_disk.contains(&payload_beta),
-        "beta payload missing or interleaved: {on_disk:?}"
-    );
+    for payload in [&payload_alpha, &payload_beta] {
+        let mut previous_at = 0;
+        for line in payload.lines() {
+            let record = format!("{line}\n");
+            let at = on_disk
+                .find(&record)
+                .unwrap_or_else(|| panic!("record {record:?} missing from {on_disk:?}"));
+            assert_eq!(
+                on_disk.matches(&record).count(),
+                1,
+                "record {record:?} duplicated or overwritten in {on_disk:?}"
+            );
+            assert!(
+                at >= previous_at,
+                "per-writer record order changed in {on_disk:?}"
+            );
+            previous_at = at;
+        }
+    }
     assert_eq!(
         on_disk.len(),
-        "seed\n".len() + 2 * HARNESS_BANNER.len() + payload_alpha.len() + payload_beta.len(),
+        "seed\n".len() + payload_alpha.len() + payload_beta.len(),
         "appended bytes lost or duplicated: {on_disk:?}"
     );
 }
@@ -414,24 +503,217 @@ fn append_deadline_returns_promptly_and_preserves_seed() {
         "deadline path blocked for {elapsed:?}"
     );
 
-    // The drain was detached, not joined: the payload the child flushed
-    // before sleeping still lands in the append file once the killed
-    // child's pipe closes. Poll briefly instead of assuming it is there.
+    // Sink workers are joined before the timeout return: the payload the
+    // child flushed before sleeping is complete in the append file
+    // immediately, with nothing landing after the return.
     let expected = format!("seed\n{HARNESS_BANNER}{}", expected_payload("out", 1));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let on_disk = fs::read_to_string(dir.path("out.log")).unwrap();
-        if on_disk == expected {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "payload never landed after deadline: {on_disk:?}"
-        );
-        assert!(
-            expected.starts_with(&on_disk) || on_disk.starts_with("seed\n"),
-            "seed corrupted while draining: {on_disk:?}"
-        );
+    assert_eq!(fs::read_to_string(dir.path("out.log")).unwrap(), expected);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        fs::read_to_string(dir.path("out.log")).unwrap(),
+        expected,
+        "appended bytes landed after the deadline return"
+    );
+}
+
+#[test]
+fn append_descendant_holding_pipe_times_out_at_deadline() {
+    let _guard = serial();
+    let previous = set_defaults(CommandDefaults::new().timeout(Duration::from_millis(1000)));
+    let _defaults = RestoreDefaults(previous);
+
+    let dir = Scratch::new();
+    fs::write(dir.path("out.log"), b"seed-out\n").unwrap();
+    fs::write(dir.path("err.log"), b"seed-err\n").unwrap();
+    let pid_path = dir.path("grandchild.pid");
+    let started = Instant::now();
+    // The leader writes both payloads, spawns a grandchild inheriting
+    // both pipes, and exits successfully. EOF is held by the grandchild
+    // alone, so the deadline — not leader exit — must end the run, and
+    // the tree kill must reclaim the grandchild.
+    let result = fixture_runner(&dir)
+        .env("APPEND_FIXTURE_PREFIX", "out")
+        .env("APPEND_FIXTURE_COUNT", "1")
+        .env("APPEND_FIXTURE_STDERR_PREFIX", "err")
+        .env("APPEND_FIXTURE_STDERR_COUNT", "1")
+        .env("APPEND_FIXTURE_SPAWN_GRANDCHILD", "1")
+        .env("APPEND_FIXTURE_GRANDCHILD_SLEEP_MS", "10000")
+        .env("APPEND_FIXTURE_PID_PATH", pid_path.to_str().unwrap())
+        .output(r#""$CHILD" --ignored --exact append_fixture --nocapture >> out.log 2>> err.log"#);
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(result, Err(Error::Exec(ExecError::TimedOut { .. }))),
+        "expected deadline through descendant-held EOF, got {result:?} after {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(5), "blocked for {elapsed:?}");
+
+    // Leader banner + payload, then the grandchild's own libtest banner
+    // (it is the same fixture binary) into the inherited pipe.
+    let expected_out = format!(
+        "seed-out\n{HARNESS_BANNER}{}{HARNESS_BANNER}",
+        expected_payload("out", 1)
+    );
+    let expected_err = format!("seed-err\n{}", expected_payload("err", 1));
+    assert_eq!(
+        fs::read_to_string(dir.path("out.log")).unwrap(),
+        expected_out,
+        "stdout payload must be complete at return"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path("err.log")).unwrap(),
+        expected_err,
+        "stderr payload must be complete at return"
+    );
+
+    // No post-return writes: both files must stay byte-identical.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        fs::read_to_string(dir.path("out.log")).unwrap(),
+        expected_out
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path("err.log")).unwrap(),
+        expected_err
+    );
+
+    // The grandchild was reclaimed by the tree kill, not left sleeping.
+    let pid_text = fs::read_to_string(&pid_path).expect("grandchild pid file");
+    let pid: u32 = pid_text.trim().parse().expect("grandchild pid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while pid_alive(pid) {
+        assert!(Instant::now() < deadline, "grandchild {pid} leaked");
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn append_failed_spawn_in_pipeline_leaves_no_post_return_writes() {
+    let _guard = serial();
+    if !require_echo() {
+        return;
+    }
+    let dir = Scratch::new();
+    fs::write(dir.path("out.log"), b"seed\n").unwrap();
+    let result = Runner::new()
+        .current_dir(&dir.0)
+        .output("echo out-payload >> out.log | vrun-append-missing-child-xyz");
+    assert!(
+        matches!(result, Err(Error::Exec(ExecError::Spawn { .. }))),
+        "expected spawn error, got {result:?}"
+    );
+    let settled = read_normalized(&dir, "out.log");
+    assert_eq!(settled, "seed\nout-payload\n");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        read_normalized(&dir, "out.log"),
+        settled,
+        "appended bytes landed after the failed pipeline returned"
+    );
+}
+
+#[test]
+fn append_overridden_redirects_only_final_receives_payload() {
+    use std::fmt::Write as _;
+
+    let _guard = serial();
+    let dir = Scratch::new();
+    let mut script = String::from(r#""$CHILD" --ignored --exact append_fixture --nocapture"#);
+    for index in 0..12 {
+        let _ = write!(script, " >> r{index}.log");
+    }
+    let result = fixture_runner(&dir)
+        .env("APPEND_FIXTURE_PREFIX", "out")
+        .env("APPEND_FIXTURE_COUNT", "1")
+        .output(&script)
+        .expect("run");
+    assert!(result.is_ok(), "stderr: {}", result.error_text());
+    // Every target is opened in source order (created), but only the
+    // final effective stdout route may receive payload — and only it
+    // may occupy a supervised worker.
+    for index in 0..11 {
+        assert_eq!(
+            fs::read_to_string(dir.path(&format!("r{index}.log"))).unwrap(),
+            "",
+            "overridden redirect r{index}.log received payload"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(dir.path("r11.log")).unwrap(),
+        format!("{HARNESS_BANNER}{}", expected_payload("out", 1))
+    );
+}
+
+#[test]
+fn append_simultaneous_large_stdout_and_stderr() {
+    let _guard = serial();
+    let dir = Scratch::new();
+    fs::write(dir.path("large-out.log"), b"seed-out\n").unwrap();
+    fs::write(dir.path("large-err.log"), b"seed-err\n").unwrap();
+    let result = fixture_runner(&dir)
+        .env("APPEND_FIXTURE_PREFIX", "row")
+        .env("APPEND_FIXTURE_COUNT", "20000")
+        .env("APPEND_FIXTURE_STDERR_PREFIX", "erow")
+        .env("APPEND_FIXTURE_STDERR_COUNT", "20000")
+        .output(
+            r#""$CHILD" --ignored --exact append_fixture --nocapture >> large-out.log 2>> large-err.log"#,
+        )
+        .expect("run");
+    assert!(result.is_ok(), "stderr: {}", result.error_text());
+    assert_eq!(
+        fs::read_to_string(dir.path("large-out.log")).unwrap(),
+        format!(
+            "seed-out\n{HARNESS_BANNER}{}",
+            expected_payload("row", 20000)
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path("large-err.log")).unwrap(),
+        format!("seed-err\n{}", expected_payload("erow", 20000))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn append_sink_write_failure_kills_sleeping_child_promptly() {
+    let _guard = serial();
+    let dir = Scratch::new();
+    // /dev/full accepts opens but fails every write with ENOSPC: a
+    // deterministic injected sink failure. The child sleeps after
+    // writing, so only early sink-failure supervision can end the run
+    // promptly and surface the sink error instead of waiting it out.
+    let started = Instant::now();
+    let result = fixture_runner(&dir)
+        .env("APPEND_FIXTURE_PREFIX", "out")
+        .env("APPEND_FIXTURE_COUNT", "1")
+        .env("APPEND_FIXTURE_SLEEP_MS", "10000")
+        .output(r#""$CHILD" --ignored --exact append_fixture --nocapture >> /dev/full"#);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "sink failure was not supervised promptly ({elapsed:?})"
+    );
+    // The script error keeps the full chain: sink path and stream here,
+    // wrapping the core sink error (program, stream, ENOSPC cause) below.
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Sink {
+                path,
+                stream: neotales_exec::OutputStream::Stdout,
+                source,
+            }) if path.to_str().is_some_and(|p| p.ends_with("full"))
+                && matches!(
+                    source.as_ref(),
+                    neotales_exec::Error::Sink { .. }
+                )
+        ),
+        "expected chained sink error for /dev/full, got {result:?}"
+    );
+    if let Err(Error::Sink { source, .. }) = &result {
+        assert!(
+            std::error::Error::source(source.as_ref()).is_some(),
+            "core sink error must retain its io cause"
+        );
     }
 }

@@ -82,6 +82,22 @@ pub enum Error {
         /// The timeout duration that elapsed.
         duration: Duration,
     },
+    /// A supervised output sink failed, or sinks were used where they are
+    /// not supported.
+    ///
+    /// When raised by execution, `stage` indexes the pipeline stage whose
+    /// stream was routed to the sink, so callers can attribute the failure
+    /// to an exact stage even when several stages share a program name.
+    Sink {
+        /// Index of the pipeline stage that owned the sink.
+        stage: usize,
+        /// The program whose stream was routed to the sink.
+        program: std::ffi::OsString,
+        /// The stream (`stdout` or `stderr`) routed to the sink.
+        stream: OutputStream,
+        /// What the sink reported, or why sinks are unsupported here.
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for Error {
@@ -134,6 +150,18 @@ impl fmt::Display for Error {
                     display(program)
                 )
             }
+            Self::Sink {
+                program,
+                stream,
+                source,
+                ..
+            } => {
+                write!(
+                    formatter,
+                    "{} {stream} sink failed: {source}",
+                    display(program)
+                )
+            }
         }
     }
 }
@@ -141,7 +169,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Spawn { source, .. } | Self::Wait { source, .. } => Some(source),
+            Self::Spawn { source, .. } | Self::Wait { source, .. } | Self::Sink { source, .. } => {
+                Some(source)
+            }
             _ => None,
         }
     }

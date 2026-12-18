@@ -30,6 +30,20 @@ pub enum Error {
         /// The underlying I/O error.
         source: io::Error,
     },
+    /// Writing to a redirection sink failed.
+    ///
+    /// Carries the sink path assigned by this script layer alongside the
+    /// full core error as its source, so the chain retains the path, the
+    /// program and stream from the core sink error, and the underlying
+    /// I/O cause.
+    Sink {
+        /// The redirection target that operated as the sink.
+        path: PathBuf,
+        /// The stream routed to the sink.
+        stream: neotales_exec::OutputStream,
+        /// The core execution error, carrying stage, program and cause.
+        source: Box<neotales_exec::Error>,
+    },
     /// A builtin command (`export`, `dotenv`, `unset`, `cd`, `pwd`, `cwd`, `pushd`, `popd`,
     /// `exit`) received invalid arguments or failed.
     Builtin {
@@ -56,6 +70,15 @@ impl fmt::Display for Error {
                 source,
             } => write!(formatter, "I/O error on {}: {source}", path.display()),
             Self::Io { path: None, source } => write!(formatter, "I/O error: {source}"),
+            Self::Sink {
+                path,
+                stream,
+                source,
+            } => write!(
+                formatter,
+                "sink error on {} ({stream}): {source}",
+                path.display()
+            ),
             Self::Builtin { name, message } => write!(formatter, "{name}: {message}"),
         }
     }
@@ -66,6 +89,7 @@ impl std::error::Error for Error {
         match self {
             Self::Exec(error) => Some(error),
             Self::Io { source, .. } => Some(source),
+            Self::Sink { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }

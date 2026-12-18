@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::rc::Rc;
@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 
 use neotales_dotenv::QuoteStyle;
 use neotales_env::ExpandOptions;
-use neotales_exec::Command;
+use neotales_exec::{Command, OutputStream};
 use neotales_gotmpl::Value;
 
 use crate::ast::{
@@ -568,7 +568,7 @@ impl ExecState {
     fn run_external_pipeline(&mut self, exprs: &[&CommandExpr]) -> Result<i32, Error> {
         let mut writers = WriterGuard::default();
         let mut built: Vec<Command> = Vec::with_capacity(exprs.len());
-        let mut append_drains: Vec<AppendDrain> = Vec::new();
+        let mut sink_paths: Vec<SinkPath> = Vec::new();
         let last_idx = exprs.len() - 1;
 
         for (index, expr) in exprs.iter().enumerate() {
@@ -588,8 +588,9 @@ impl ExecState {
                 is_last,
                 piped_in,
                 &mut writers,
+                index,
             )?;
-            append_drains.extend(item.take_append_drains());
+            sink_paths.extend(item.take_sink_paths());
             built.push(item.command);
         }
 
@@ -605,11 +606,7 @@ impl ExecState {
 
         let result = exec_pipe.exec();
         writers.join_all();
-        // As in `run_command`: never block joining drains after a failed
-        // or timed-out execution; detach them and surface the exec error.
-        let drain_result = finish_append_drains(append_drains, result.is_ok());
-        let output = result?;
-        drain_result?;
+        let output = result.map_err(|error| map_sink_error(Error::from(error), &sink_paths))?;
 
         if self.capture_stdout {
             append_output(&mut self.stdout, output.stdout, self.max_output_bytes);
@@ -898,21 +895,16 @@ impl ExecState {
             true,
             piped_in,
             &mut writers,
+            0,
         )?;
         if let Some(limit) = self.max_output_bytes {
             built.command = built.command.max_output_bytes(limit);
         }
-        let append_drains = built.take_append_drains();
+        let sink_paths = built.take_sink_paths();
 
         let result = built.command.exec();
         writers.join_all();
-        // Join the append drains only when execution completed: a timeout
-        // or other execution error must return promptly, so on that path
-        // the drains are detached (their pipe closes when the supervised
-        // child tree is killed) instead of being joined here.
-        let drain_result = finish_append_drains(append_drains, result.is_ok());
-        let output = result?;
-        drain_result?;
+        let output = result.map_err(|error| map_sink_error(Error::from(error), &sink_paths))?;
 
         if self.capture_stdout && !built.has_stdout_redirect {
             append_output(&mut self.stdout, output.stdout, self.max_output_bytes);
@@ -933,6 +925,7 @@ impl ExecState {
         capture_stdout_if_unredirected: bool,
         piped_stdin: Option<Vec<u8>>,
         writers: &mut WriterGuard,
+        stage_index: usize,
     ) -> Result<BuiltCommand, Error> {
         let mut args = Vec::with_capacity(arg_words.len());
         for word in arg_words {
@@ -948,30 +941,34 @@ impl ExecState {
         let mut has_stdin_redirect = false;
         let mut has_stdout_redirect = false;
         let mut has_stderr_redirect = false;
-        let mut append_drains: Vec<AppendDrain> = Vec::new();
+        // Every redirect target is opened in source order below, so the
+        // create/truncate side effects of overridden redirects happen
+        // exactly as before. Only the final route per stream is attached
+        // to the command afterwards, so overridden appends never occupy
+        // a supervised sink worker.
+        let mut stdout_route: Option<FinalRoute> = None;
+        let mut stderr_route: Option<FinalRoute> = None;
 
         for redirect in redirects {
             match redirect {
                 Redirect::StdoutCreate(word) => {
-                    let file = self.open_write_file(word, false)?;
-                    cmd = cmd.stdout(Stdio::from(file));
+                    stdout_route = Some(FinalRoute::Create(self.open_write_file(word, false)?));
                     has_stdout_redirect = true;
                 }
                 Redirect::StdoutAppend(word) => {
                     let path = self.resolve_redirect_path(word)?;
                     let file = open_write_target(&path, true)?;
-                    cmd = cmd.stdout(append_stdio(file, path, &mut append_drains)?);
+                    stdout_route = Some(FinalRoute::Append { file, path });
                     has_stdout_redirect = true;
                 }
                 Redirect::StderrCreate(word) => {
-                    let file = self.open_write_file(word, false)?;
-                    cmd = cmd.stderr(Stdio::from(file));
+                    stderr_route = Some(FinalRoute::Create(self.open_write_file(word, false)?));
                     has_stderr_redirect = true;
                 }
                 Redirect::StderrAppend(word) => {
                     let path = self.resolve_redirect_path(word)?;
                     let file = open_write_target(&path, true)?;
-                    cmd = cmd.stderr(append_stdio(file, path, &mut append_drains)?);
+                    stderr_route = Some(FinalRoute::Append { file, path });
                     has_stderr_redirect = true;
                 }
                 Redirect::StdinFile(word) => {
@@ -997,6 +994,26 @@ impl ExecState {
             }
         }
 
+        let mut sink_paths: Vec<SinkPath> = Vec::new();
+        if let Some(route) = stdout_route.take() {
+            cmd = apply_final_route(
+                cmd,
+                route,
+                OutputStream::Stdout,
+                stage_index,
+                &mut sink_paths,
+            );
+        }
+        if let Some(route) = stderr_route.take() {
+            cmd = apply_final_route(
+                cmd,
+                route,
+                OutputStream::Stderr,
+                stage_index,
+                &mut sink_paths,
+            );
+        }
+
         if !has_stdin_redirect {
             if let Some(bytes) = piped_stdin {
                 let (stdio, handle) = pipe_bytes_to_stdio(bytes)?;
@@ -1018,7 +1035,7 @@ impl ExecState {
             command: cmd,
             has_stdout_redirect,
             has_stderr_redirect,
-            append_drains,
+            sinks: sink_paths,
         })
     }
 
@@ -1477,109 +1494,100 @@ struct BuiltCommand {
     command: Command,
     has_stdout_redirect: bool,
     has_stderr_redirect: bool,
-    append_drains: Vec<AppendDrain>,
+    sinks: Vec<SinkPath>,
 }
 
 impl BuiltCommand {
-    fn take_append_drains(&mut self) -> Vec<AppendDrain> {
-        std::mem::take(&mut self.append_drains)
+    fn take_sink_paths(&mut self) -> Vec<SinkPath> {
+        std::mem::take(&mut self.sinks)
     }
 }
 
-/// A supervised parent-side drain feeding one Windows append sink.
-///
-/// On Windows an append target is opened append-only (`FILE_APPEND_DATA`
-/// without `FILE_WRITE_DATA`): this process can write through it, and the
-/// kernel appends every write at EOF, but a child inheriting it as stdout
-/// or stderr rejects it as not writable (`EBADF`, e.g. MSYS2 `echo`). For
-/// external children the child therefore receives a pipe instead, and this
-/// drain concurrently copies pipe chunks to the append-only handle —
-/// streaming, with no post-exit buffering through `Command::output`
-/// capture. The thread is joined only after successful execution (see
-/// [`finish_append_drains`]); dropping the handle detaches it.
-struct AppendDrain {
+/// One final append sink attached to a built command, keyed by the exact
+/// stage and stream the core error attributes failures to.
+#[derive(Clone)]
+struct SinkPath {
+    stage: usize,
+    stream: OutputStream,
     path: PathBuf,
-    handle: Option<JoinHandle<io::Result<()>>>,
 }
 
-/// Finishes append drains at the end of an execution.
+/// The last redirect seen for one stream. Earlier targets were opened
+/// (with their create/truncate side effects) and then replaced.
+enum FinalRoute {
+    Create(File),
+    Append { file: File, path: PathBuf },
+}
+
+/// Attaches the final route for one stream to the command.
 ///
-/// When the execution completed, block until every drain reaches pipe EOF
-/// and propagate the first write/read failure as an I/O error. When it did
-/// not (spawn failure, wait failure, termination, deadline), detach the
-/// drains instead of joining them: joining could block on a pipe whose
-/// write end a descendant still holds, whereas the supervised child tree
-/// has been killed and the detached drain ends — still appending any
-/// buffered bytes — once the pipe closes. The execution error takes
-/// precedence and is returned by the caller.
-fn finish_append_drains(drains: Vec<AppendDrain>, completed: bool) -> Result<(), Error> {
-    let mut first_error: Option<Error> = None;
-    for mut drain in drains {
-        let Some(handle) = drain.handle.take() else {
-            continue;
-        };
-        if !completed {
-            drop(handle);
-            continue;
-        }
-        let result = match handle.join() {
-            Ok(result) => result,
-            Err(_) => Err(io::Error::other("append drain thread stopped")),
-        };
-        if let Err(source) = result
-            && first_error.is_none()
-        {
-            first_error = Some(Error::Io {
-                path: Some(drain.path.clone()),
-                source,
-            });
-        }
+/// Append targets are handed to core as supervised sinks on every
+/// platform rather than inherited as child stdio. On Windows that is
+/// required: an append-only handle (`FILE_APPEND_DATA` without
+/// `FILE_WRITE_DATA`) cannot be inherited — the child rejects it as not
+/// writable (`EBADF`, e.g. MSYS2 `echo`) even though this process writes
+/// through it fine, with the kernel appending at EOF. Routing uniformly
+/// through core sinks keeps one supervision contract everywhere: the
+/// parent-owned handle is written only by core's joined sink workers, so
+/// deadlines apply through pipe EOF and no writer outlives the execution.
+fn apply_final_route(
+    cmd: Command,
+    route: FinalRoute,
+    stream: OutputStream,
+    stage: usize,
+    sinks: &mut Vec<SinkPath>,
+) -> Command {
+    match route {
+        FinalRoute::Create(file) => match stream {
+            OutputStream::Stdout => cmd.stdout(Stdio::from(file)),
+            OutputStream::Stderr => cmd.stderr(Stdio::from(file)),
+        },
+        FinalRoute::Append { file, path } => append_command(cmd, file, path, stream, stage, sinks),
     }
-    first_error.map_or(Ok(()), Err)
 }
 
-/// The stdio an external child writes append-redirected output through.
-///
-/// On Windows: the write end of a fresh pipe, with a drain thread copying
-/// the read end to the append-only `file` concurrently (see
-/// [`AppendDrain`]). Elsewhere: the append file itself — POSIX `O_APPEND`
-/// handles are inherited safely by every child, so no drain is needed.
-#[cfg(windows)]
-fn append_stdio(file: File, path: PathBuf, drains: &mut Vec<AppendDrain>) -> Result<Stdio, Error> {
-    const CHUNK: usize = 8192;
-    let (mut reader, writer) =
-        std::io::pipe().map_err(|source| Error::Io { path: None, source })?;
-    let handle = thread::Builder::new()
-        .spawn(move || -> io::Result<()> {
-            let mut file = file;
-            let mut chunk = [0_u8; CHUNK];
-            loop {
-                match std::io::Read::read(&mut reader, &mut chunk) {
-                    Ok(0) => return Ok(()),
-                    Ok(count) => file.write_all(&chunk[..count])?,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                    Err(err) => return Err(err),
-                }
-            }
-        })
-        .map_err(|source| Error::Io { path: None, source })?;
-    drains.push(AppendDrain {
-        path,
-        handle: Some(handle),
-    });
-    Ok(Stdio::from(writer))
-}
-
-// The Windows twin below can fail to create the pipe or drain thread, so
-// both share the `Result` signature the callers use.
-#[cfg(not(windows))]
-#[allow(clippy::unnecessary_wraps)]
-fn append_stdio(
+fn append_command(
+    cmd: Command,
     file: File,
-    _path: PathBuf,
-    _drains: &mut Vec<AppendDrain>,
-) -> Result<Stdio, Error> {
-    Ok(Stdio::from(file))
+    path: PathBuf,
+    stream: OutputStream,
+    stage: usize,
+    sinks: &mut Vec<SinkPath>,
+) -> Command {
+    sinks.push(SinkPath {
+        stage,
+        stream,
+        path,
+    });
+    match stream {
+        OutputStream::Stdout => cmd.stdout_sink(file),
+        OutputStream::Stderr => cmd.stderr_sink(file),
+    }
+}
+
+/// Wraps a core sink failure with the sink path this layer assigned,
+/// keeping the core error (stage, program, stream, cause) as the source
+/// below the path-bearing script error.
+fn map_sink_error(error: Error, sinks: &[SinkPath]) -> Error {
+    let Error::Exec(neotales_exec::Error::Sink { stage, stream, .. }) = &error else {
+        return error;
+    };
+    let (stage, stream) = (*stage, *stream);
+    let Some(sink) = sinks
+        .iter()
+        .find(|sink| sink.stage == stage && sink.stream == stream)
+    else {
+        return error;
+    };
+    let path = sink.path.clone();
+    match error {
+        Error::Exec(source) => Error::Sink {
+            path,
+            stream,
+            source: Box::new(source),
+        },
+        other => other,
+    }
 }
 
 #[derive(Default)]

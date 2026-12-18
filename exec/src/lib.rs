@@ -31,4 +31,4 @@ pub use executables::{Executable, find, register};
 pub use finder::{WhichOptions, which, which_all, which_first};
 pub use log::{CommandView, LoggerHandle, add_logger};
 pub use output::{Output, Stage};
-pub use pipeline::Pipeline;
+pub use pipeline::{MAX_SINK_STREAMS, Pipeline};
